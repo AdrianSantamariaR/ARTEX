@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -135,9 +136,13 @@ func (e *vm) callPkg(pkg, fn string, args []any) any {
 	case "encoding/json":
 		need(1)
 		if fn == "Marshal" {
+			before := e.memUsed
+			accountJSONMarshal(e, args[0], 0)
 			raw, err := json.Marshal(args[0])
 			if err == nil {
-				e.alloc(int64(len(raw)))
+				if extra := int64(len(raw)) - (e.memUsed - before); extra > 0 {
+					e.alloc(extra)
+				}
 			}
 			return multiVal{raw, err}
 		}
@@ -281,4 +286,132 @@ func (e *vm) callPkg(pkg, fn string, args []any) any {
 	}
 	e.failf("unsupported stdlib call %s.%s", pkg, fn)
 	return nil
+}
+
+// accountJSONMarshal walks v and charges the VM memory budget and checks
+// context cancellation *before* encoding/json.Marshal runs. Without this, a
+// small DAG of aliased slices or maps (e.g. a = []any{a, a} repeated 20 times)
+// expands exponentially inside json.Marshal before e.alloc ever executes.
+func accountJSONMarshal(e *vm, v any, depth int) {
+	if depth > 64 {
+		e.fail(ErrMemoryLimit)
+	}
+	if e.ctx.Err() != nil {
+		e.fail(ErrTimeout)
+	}
+	switch x := v.(type) {
+	case nil:
+		e.alloc(4)
+	case string:
+		e.alloc(int64(len(x)) + 2)
+	case []byte:
+		e.alloc(int64(base64.StdEncoding.EncodedLen(len(x))) + 2)
+	case []any:
+		e.alloc(int64(len(x)) + 2)
+		for _, item := range x {
+			accountJSONMarshal(e, item, depth+1)
+		}
+	case []string:
+		e.alloc(int64(len(x)) + 2)
+		for _, s := range x {
+			e.alloc(int64(len(s)) + 2)
+		}
+	case []int64:
+		e.alloc(int64(len(x))*8 + 2)
+	case []int:
+		e.alloc(int64(len(x))*8 + 2)
+	case []float64:
+		e.alloc(int64(len(x))*8 + 2)
+	case []bool:
+		e.alloc(int64(len(x))*6 + 2)
+	case map[string]any:
+		e.alloc(int64(len(x))*4 + 2)
+		for k, val := range x {
+			e.alloc(int64(len(k)) + 4)
+			accountJSONMarshal(e, val, depth+1)
+		}
+	case map[string]string:
+		e.alloc(int64(len(x))*4 + 2)
+		for k, val := range x {
+			e.alloc(int64(len(k)+len(val)) + 6)
+		}
+	case map[string][]string:
+		e.alloc(int64(len(x))*4 + 2)
+		for k, vals := range x {
+			e.alloc(int64(len(k)) + 4)
+			accountJSONMarshal(e, vals, depth+1)
+		}
+	case *Request:
+		if x == nil {
+			e.alloc(4)
+			return
+		}
+		e.alloc(int64(len(x.Scheme)+len(x.Host)+len(x.Port)+len(x.Method)+len(x.Path)+len(x.RawQuery)) + 96)
+		accountJSONMarshal(e, x.Headers, depth+1)
+		accountJSONMarshal(e, x.Body, depth+1)
+	case *Response:
+		if x == nil {
+			e.alloc(4)
+			return
+		}
+		e.alloc(48)
+		accountJSONMarshal(e, x.Headers, depth+1)
+		accountJSONMarshal(e, x.Body, depth+1)
+	default:
+		accountJSONReflect(e, reflect.ValueOf(v), depth)
+	}
+}
+
+func accountJSONReflect(e *vm, rv reflect.Value, depth int) {
+	if depth > 64 {
+		e.fail(ErrMemoryLimit)
+	}
+	if e.ctx.Err() != nil {
+		e.fail(ErrTimeout)
+	}
+	if !rv.IsValid() {
+		e.alloc(4)
+		return
+	}
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if rv.IsNil() {
+			e.alloc(4)
+			return
+		}
+		accountJSONReflect(e, rv.Elem(), depth+1)
+	case reflect.String:
+		e.alloc(int64(rv.Len()) + 2)
+	case reflect.Slice, reflect.Array:
+		if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+			e.alloc(int64(base64.StdEncoding.EncodedLen(rv.Len())) + 2)
+			return
+		}
+		n := rv.Len()
+		e.alloc(int64(n) + 2)
+		for i := 0; i < n; i++ {
+			accountJSONReflect(e, rv.Index(i), depth+1)
+		}
+	case reflect.Map:
+		e.alloc(int64(rv.Len())*4 + 2)
+		iter := rv.MapRange()
+		for iter.Next() {
+			accountJSONReflect(e, iter.Key(), depth+1)
+			accountJSONReflect(e, iter.Value(), depth+1)
+		}
+	case reflect.Struct:
+		rt := rv.Type()
+		n := rt.NumField()
+		e.alloc(int64(n)*4 + 2)
+		for i := 0; i < n; i++ {
+			f := rt.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			e.alloc(int64(len(f.Name)) + 4)
+			accountJSONReflect(e, rv.Field(i), depth+1)
+		}
+	default:
+		e.alloc(8)
+	}
 }

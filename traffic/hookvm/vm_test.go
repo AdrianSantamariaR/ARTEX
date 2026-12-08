@@ -534,3 +534,135 @@ func OnRequest(req *Request) error {
 		t.Fatalf("X-Eq = %q, want FTFTT", got)
 	}
 }
+
+func TestJSONMarshalDAGEnforcesMemoryLimitBeforeAllocating(t *testing.T) {
+	// A 20-level binary DAG expands to 2^20 * 35 bytes (~36 MiB) in json.Marshal
+	// while using <1 KiB of VM memory before the call. json.Marshal must fail
+	// with ErrMemoryLimit before allocating megabytes.
+	src := `package hook
+import "encoding/json"
+func OnRequest(req *Request) error {
+	var a any = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for i := 0; i < 20; i++ {
+		a = []any{a, a}
+	}
+	_, _ = json.Marshal(a)
+	return nil
+}`
+	prog, err := Compile("request", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err = prog.RunRequest(context.Background(), &Request{}, RunOptions{MaxMemory: 64 * 1024})
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrMemoryLimit) {
+		t.Fatalf("RunRequest err = %v, want ErrMemoryLimit", err)
+	}
+	allocDelta := after.TotalAlloc - before.TotalAlloc
+	if allocDelta > 4*1024*1024 {
+		t.Fatalf("json.Marshal allocated %d bytes before failing ErrMemoryLimit (limit 64 KiB)", allocDelta)
+	}
+
+	// Same DAG with *Request (holding a 32 KiB body) and map[string][]string
+	// leaves must also fail with ErrMemoryLimit before marshaling.
+	reqSrc := `package hook
+import "encoding/json"
+func OnRequest(req *Request) error {
+	var a any = req
+	for i := 0; i < 12; i++ {
+		a = []any{a, a}
+	}
+	_, _ = json.Marshal(a)
+	return nil
+}`
+	reqProg, err := Compile("request", reqSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigReq := &Request{Body: bytes.Repeat([]byte("a"), 32*1024), Headers: map[string][]string{"X-Big": {strings.Repeat("b", 1024)}}}
+	runtime.ReadMemStats(&before)
+	err = reqProg.RunRequest(context.Background(), bigReq, RunOptions{MaxMemory: 64 * 1024})
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrMemoryLimit) {
+		t.Fatalf("*Request DAG RunRequest err = %v, want ErrMemoryLimit", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > 4*1024*1024 {
+		t.Fatalf("*Request DAG json.Marshal allocated %d bytes before ErrMemoryLimit", delta)
+	}
+
+	// Cyclic slice must fail cleanly with ErrMemoryLimit instead of overflowing the stack.
+	cycSrc := `package hook
+import "encoding/json"
+func OnRequest(req *Request) error {
+	a := []any{nil}
+	a[0] = a
+	_, _ = json.Marshal(a)
+	return nil
+}`
+	cycProg, err := Compile("request", cycSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cycProg.RunRequest(context.Background(), &Request{}, RunOptions{MaxMemory: 64 * 1024}); !errors.Is(err, ErrMemoryLimit) {
+		t.Fatalf("cyclic slice RunRequest err = %v, want ErrMemoryLimit", err)
+	}
+
+	// multiVal DAG (defined slice type not matching []any) must also be caught.
+	mvSrc := `package hook
+import "encoding/json"
+func pair(x any) (any, any) { return x, x }
+func OnRequest(req *Request) error {
+	var a any = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for i := 0; i < 20; i++ {
+		a, _ = pair(a), nil
+	}
+	_, _ = json.Marshal(a)
+	return nil
+}`
+	mvProg, err := Compile("request", mvSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&before)
+	err = mvProg.RunRequest(context.Background(), &Request{}, RunOptions{MaxMemory: 64 * 1024})
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrMemoryLimit) {
+		t.Fatalf("multiVal DAG RunRequest err = %v, want ErrMemoryLimit", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > 4*1024*1024 {
+		t.Fatalf("multiVal DAG json.Marshal allocated %d bytes before ErrMemoryLimit", delta)
+	}
+
+	// *strconv.NumError leaf amplification must also be caught by reflection fallback.
+	numErrSrc := `package hook
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
+func OnRequest(req *Request) error {
+	s := strings.Repeat("x", 16384)
+	_, err := strconv.Atoi(s)
+	var a any = err
+	for i := 0; i < 8; i++ {
+		a = []any{a, a}
+	}
+	_, _ = json.Marshal(a)
+	return nil
+}`
+	numErrProg, err := Compile("request", numErrSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&before)
+	err = numErrProg.RunRequest(context.Background(), &Request{}, RunOptions{MaxMemory: 64 * 1024})
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrMemoryLimit) {
+		t.Fatalf("*strconv.NumError DAG RunRequest err = %v, want ErrMemoryLimit", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > 4*1024*1024 {
+		t.Fatalf("*strconv.NumError DAG json.Marshal allocated %d bytes before ErrMemoryLimit", delta)
+	}
+}
