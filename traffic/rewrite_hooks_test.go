@@ -276,6 +276,81 @@ func OnRequest(req *Request) error {
 	}
 }
 
+func TestDryRunHookPreservesPercentEncodedPathWhenUntouched(t *testing.T) {
+	hook := HookDef{
+		ID:      1,
+		Name:    "header-only",
+		Phase:   "request",
+		Enabled: true,
+		Source: `package hook
+func OnRequest(req *Request) error {
+	req.SetHeader("X-Tag", "1")
+	return nil
+}`,
+	}
+	cases := []string{
+		"https://example.com/api/100%25",
+		"https://example.com/api/items/a%2Fb",
+		"https://example.com/api/a%3Fb?x=1",
+		"https://example.com/files/a%20b",
+	}
+	for _, rawURL := range cases {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origURI := u.RequestURI()
+		in := rewrite.Input{
+			Request: rewrite.Request{
+				Method: http.MethodGet,
+				URL:    u,
+				Header: http.Header{},
+			},
+		}
+		res, err := DryRunHook(hook, in, nil)
+		if err != nil {
+			t.Fatalf("%s: DryRunHook err: %v", rawURL, err)
+		}
+		if !res.Changed || res.Request.Header.Get("X-Tag") != "1" {
+			t.Fatalf("%s: header edit dropped: %+v", rawURL, res)
+		}
+		if gotURI := res.Request.URL.RequestURI(); gotURI != origURI {
+			t.Fatalf("%s: untouched URL changed from %q to %q", rawURL, origURI, gotURI)
+		}
+		for _, ln := range res.Lines {
+			if ln.Field == "url" {
+				t.Fatalf("%s: emitted spurious url trace line: %+v", rawURL, ln)
+			}
+		}
+	}
+
+	// Mutating only RawQuery on a percent-encoded path must preserve the encoded path.
+	queryHook := HookDef{
+		ID:      2,
+		Name:    "query-only",
+		Phase:   "request",
+		Enabled: true,
+		Source: `package hook
+func OnRequest(req *Request) error {
+	req.RawQuery = "v=2"
+	return nil
+}`,
+	}
+	u, err := url.Parse("https://example.com/api/items/a%2Fb?v=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := DryRunHook(queryHook, rewrite.Input{
+		Request: rewrite.Request{Method: http.MethodGet, URL: u, Header: http.Header{}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("query-only DryRunHook err: %v", err)
+	}
+	if got := res.Request.URL.RequestURI(); got != "/api/items/a%2Fb?v=2" {
+		t.Fatalf("query-only edit corrupted encoded path: got %q, want %q", got, "/api/items/a%2Fb?v=2")
+	}
+}
+
 func waitProxyReady(t *testing.T, addr string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)

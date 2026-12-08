@@ -339,18 +339,19 @@ func (s *HookSet) runOne(h *compiledHook, phase rewrite.Phase, req rewrite.Reque
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	origPath := req.URL.EscapedPath()
+	if origPath == "" {
+		origPath = "/"
+	}
 	vmReq := &hookvm.Request{
 		Scheme:   req.URL.Scheme,
 		Host:     req.URL.Hostname(),
 		Port:     req.URL.Port(),
 		Method:   req.Method,
-		Path:     req.URL.Path,
+		Path:     origPath,
 		RawQuery: req.URL.RawQuery,
 		Headers:  cloneHeaderMap(req.Header),
 		Body:     append([]byte(nil), req.Body...),
-	}
-	if vmReq.Path == "" {
-		vmReq.Path = "/"
 	}
 	opts := hookvm.RunOptions{MaxSteps: s.maxSteps, MaxMemory: s.maxMemory}
 
@@ -393,12 +394,16 @@ func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origRe
 	}
 
 	// 2. Path & RawQuery (never Scheme/Host/Port)
-	origURI := origReq.URL.RequestURI()
-	wantURI := vmReq.Path
-	if vmReq.RawQuery != "" {
-		wantURI += "?" + vmReq.RawQuery
+	origPath := origReq.URL.EscapedPath()
+	if origPath == "" {
+		origPath = "/"
 	}
-	if wantURI != origURI {
+	if vmReq.Path != origPath || vmReq.RawQuery != origReq.URL.RawQuery {
+		origURI := origReq.URL.RequestURI()
+		wantURI := vmReq.Path
+		if vmReq.RawQuery != "" {
+			wantURI += "?" + vmReq.RawQuery
+		}
 		u, ok := rewrite.ParsePathQuery(wantURI)
 		if !ok {
 			return origReq, origResp, nil, rewrite.ErrClassInvalidURL
