@@ -918,6 +918,52 @@ func TestDerivedExemptionNotVoidedByPrivateAddress(t *testing.T) {
 	}
 }
 
+// Per-task derived exemptions cover only that task's own sandbox egress proxy
+// ports (never another task, never another port, never a direct panel dial),
+// without exempting the actual destination URL in the same command.
+func TestTaskDerivedExemptionsScopedToTaskAndNonDirect(t *testing.T) {
+	g := newGate(t)
+	g.scope.TaskID = "13"
+	g.ic.SetTaskDerivedExemptions(func(taskID string) []string {
+		return []string{
+			"http://artex-balanced-egress-" + taskID + ":3128",
+			"socks5h://artex-balanced-egress-" + taskID + ":1080",
+		}
+	})
+
+	// Own task's proxy ports pass with zero DNS lookups.
+	g.passes("own http proxy", g.check("Bash", `{"command":"curl -I http://artex-balanced-egress-13:3128/"}`))
+	g.passes("own socks proxy", g.check("Bash", `{"command":"curl --socks5-hostname artex-balanced-egress-13:1080 --help"}`))
+	if n := g.res.total(); n != 0 {
+		t.Fatalf("%d lookups, want none for task derived exemption", n)
+	}
+
+	// Destination URL in the same command is STILL gated, while proxy is exempt.
+	req := g.requests("proxy+target", g.check("Bash", `{"command":"curl -x http://artex-balanced-egress-13:3128 https://app.example.com/"}`))
+	if req.Host != "app.example.com" || req.Port != 443 {
+		t.Fatalf("proxy+target requested %+v, want only app.example.com:443", req)
+	}
+
+	// Wrong port on own proxy is NOT exempt.
+	req = g.requests("wrong port", g.check("Bash", `{"command":"curl http://artex-balanced-egress-13:9999/"}`))
+	if req.Host != "artex-balanced-egress-13" || req.Port != 9999 {
+		t.Fatalf("wrong port requested %+v, want artex-balanced-egress-13:9999", req)
+	}
+
+	// Another task's proxy is NOT exempt.
+	req = g.requests("other task proxy", g.check("Bash", `{"command":"curl -x http://artex-balanced-egress-14:3128 http://artex-balanced-egress-13:3128/"}`))
+	if req.Host != "artex-balanced-egress-14" || req.Port != 3128 {
+		t.Fatalf("other task proxy requested %+v, want artex-balanced-egress-14:3128", req)
+	}
+
+	// Direct panel connections (c.direct == true) NEVER use task-derived exemptions.
+	c := &targetCheck{i: g.ic, ctx: context.Background(), scope: g.scope, tool: "WebFetch", direct: true}
+	reqs, res := c.run([]Target{{Kind: TargetDomain, Host: "artex-balanced-egress-13", Port: 3128}})
+	if res.Code != "" || len(reqs) != 1 || reqs[0].Host != "artex-balanced-egress-13" {
+		t.Fatalf("direct panel check = reqs=%+v res=%+v, want approval request (never exempt)", reqs, res)
+	}
+}
+
 // A void exemption is not a block: the target asks for approval like any other
 // and passes once it is pinned.
 func TestVoidExemptionFallsThroughToRequest(t *testing.T) {

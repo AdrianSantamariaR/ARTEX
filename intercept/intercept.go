@@ -391,6 +391,10 @@ type Interceptor struct {
 	// derivedExempt lists the endpoints of the platform's own services (nil =
 	// none). Injected by the server layer. See SetDerivedExemptions.
 	derivedExempt func() []string
+	// taskDerivedExempt lists per-task platform endpoints (such as a task's own
+	// sandbox egress proxy) that are exempt only for that task's non-direct tool
+	// calls. Injected by the server layer. See SetTaskDerivedExemptions.
+	taskDerivedExempt func(taskID string) []string
 	// targets is what the target gate reads and writes; resolve resolves the
 	// names it checks. firstUse holds the exemptions and pin versions whose first
 	// use this process has logged.

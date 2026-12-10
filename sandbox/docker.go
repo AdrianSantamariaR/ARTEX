@@ -163,8 +163,34 @@ func (b *DockerBackend) WorkerCount() int {
 	return len(b.tasks)
 }
 
+// TaskNetPrefix returns this Docker backend's configured task network prefix.
+func (b *DockerBackend) TaskNetPrefix() string {
+	return b.cfg.TaskNetPrefix
+}
+
+func (b *DockerBackend) containerPrefix() string {
+	return ContainerPrefix(b.cfg.TaskNetPrefix)
+}
+
+// ownsRecoveredContainer reports whether a runner-managed container discovered
+// during Recover belongs to this runner instance (identified by TaskNetPrefix).
+// Containers stamped with LabelNetPrefix must match exactly; legacy containers
+// without the label are matched by task network membership (or, when network
+// metadata is absent, only by the default-prefix runner).
+func (b *DockerBackend) ownsRecoveredContainer(tid string, labels map[string]string, networks map[string]any) bool {
+	if p, ok := labels[LabelNetPrefix]; ok && p != "" {
+		return p == b.cfg.TaskNetPrefix
+	}
+	if len(networks) > 0 {
+		_, ok := networks[b.cfg.TaskNetPrefix+tid]
+		return ok
+	}
+	return b.cfg.TaskNetPrefix == DefaultTaskNetPrefix
+}
+
 // Recover discovers existing runner-created containers by label on startup.
-// It strictly filters by artex.managed_by=artex-runner so it never adopts foreign containers.
+// It strictly filters by artex.managed_by=artex-runner and this instance's
+// TaskNetPrefix so it never adopts or removes another instance's containers.
 func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 	filters, _ := json.Marshal(map[string][]string{
 		"label": {LabelManagedBy + "=" + ManagedByRunner},
@@ -179,9 +205,12 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("%w: list containers HTTP %d: %s", ErrDockerUnavailable, resp.StatusCode, string(raw))
 	}
 	var list []struct {
-		ID     string            `json:"Id"`
-		Labels map[string]string `json:"Labels"`
-		State  string            `json:"State"`
+		ID              string            `json:"Id"`
+		Labels          map[string]string `json:"Labels"`
+		State           string            `json:"State"`
+		NetworkSettings struct {
+			Networks map[string]any `json:"Networks"`
+		} `json:"NetworkSettings"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		return 0, err
@@ -194,6 +223,9 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		}
 		tid := c.Labels[LabelTask]
 		if ValidateTaskID(tid) != nil {
+			continue
+		}
+		if !b.ownsRecoveredContainer(tid, c.Labels, c.NetworkSettings.Networks) {
 			continue
 		}
 		tc := b.tasks[tid]
@@ -651,8 +683,9 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 
 	netName := b.cfg.TaskNetPrefix + taskID
 	tc.netName = netName
-	proxyName := "artex-egress-" + taskID
-	workerName := "artex-worker-" + taskID
+	prefix := b.containerPrefix()
+	proxyName := prefix + "egress-" + taskID
+	workerName := prefix + "worker-" + taskID
 	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
 
 	if tc.scopeHash == sh {
@@ -719,6 +752,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 				LabelTask:      taskID,
 				LabelComponent: ComponentProxy,
 				LabelManagedBy: ManagedByRunner,
+				LabelNetPrefix: b.cfg.TaskNetPrefix,
 			},
 			"HostConfig": map[string]any{
 				"ReadonlyRootfs": true,
@@ -790,6 +824,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 				LabelTask:      taskID,
 				LabelComponent: ComponentWorker,
 				LabelManagedBy: ManagedByRunner,
+				LabelNetPrefix: b.cfg.TaskNetPrefix,
 			},
 			"HostConfig": map[string]any{
 				"ReadonlyRootfs": true,

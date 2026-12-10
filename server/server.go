@@ -58,10 +58,11 @@ type Server struct {
 
 	scrubSecrets bool // drop ARTEX_PG_DSN and the API keys from the environment once read (binary only)
 
-	execPriv      ExecPrivilege // identity agent processes run under; zero keeps the server's own
-	isolation     IsolationStatus
-	sandboxMode   string
-	sandboxClient SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
+	execPriv         ExecPrivilege // identity agent processes run under; zero keeps the server's own
+	isolation        IsolationStatus
+	sandboxMode      string
+	sandboxClient    SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
+	sandboxNetPrefix atomic.Pointer[string]
 
 	chatBridges *chatBridgeRunner // inbound chat bridges (issue #5); nil without PostgreSQL
 
@@ -227,6 +228,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.engine.SetKillSwitchConfig(dataDir, s.execPriv)
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
+	s.initSandboxTargetExemptions()
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{
 			Mode:          s.sandboxMode,

@@ -46,6 +46,7 @@ const (
 	LabelTask      = "artex.task"
 	LabelComponent = "artex.component"
 	LabelManagedBy = "artex.managed_by"
+	LabelNetPrefix = "artex.task_net_prefix"
 
 	ComponentWorker = "worker"
 	ComponentProxy  = "egress-proxy"
@@ -108,10 +109,44 @@ type DeleteResponse struct {
 
 // HealthResponse is the response body for GET /v1/health.
 type HealthResponse struct {
-	OK      bool   `json:"ok"`
-	Docker  bool   `json:"docker"`
-	Workers int    `json:"workers"`
-	Version string `json:"version"`
+	OK            bool   `json:"ok"`
+	Docker        bool   `json:"docker"`
+	Workers       int    `json:"workers"`
+	Version       string `json:"version"`
+	TaskNetPrefix string `json:"task_net_prefix,omitempty"`
+}
+
+// ContainerPrefix derives the container name prefix from a TaskNetPrefix so
+// multiple ARTEX instances sharing a Docker daemon never collide on
+// worker/proxy container names.
+//   - "" or "artex-task-"     -> "artex-"
+//   - "artex-balanced-task-"  -> "artex-balanced-"
+//   - "custom-"               -> "custom-"
+func ContainerPrefix(taskNetPrefix string) string {
+	p := strings.TrimSpace(taskNetPrefix)
+	if p == "" || p == DefaultTaskNetPrefix {
+		return "artex-"
+	}
+	if trimmed, ok := strings.CutSuffix(p, "-task-"); ok && trimmed != "" {
+		return trimmed + "-"
+	}
+	if !strings.HasSuffix(p, "-") {
+		p += "-"
+	}
+	return p
+}
+
+// TaskEgressProxyEndpoints returns the HTTP and SOCKS5 proxy endpoints of the
+// per-task sandbox egress proxy container for taskID.
+func TaskEgressProxyEndpoints(taskNetPrefix, taskID string) []string {
+	if ValidateTaskID(taskID) != nil {
+		return nil
+	}
+	host := ContainerPrefix(taskNetPrefix) + "egress-" + taskID
+	return []string{
+		fmt.Sprintf("http://%s:%d", host, DefaultProxyPort),
+		fmt.Sprintf("socks5h://%s:%d", host, DefaultSocksPort),
+	}
 }
 
 // PanelConfig holds panel-side sandbox configuration parsed from env.

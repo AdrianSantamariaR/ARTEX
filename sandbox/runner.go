@@ -84,6 +84,9 @@ func (rs *RunnerServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Workers: workers,
 		Version: rs.version,
 	}
+	if p, ok := rs.backend.(interface{ TaskNetPrefix() string }); ok {
+		resp.TaskNetPrefix = p.TaskNetPrefix()
+	}
 	if !dockerOK {
 		writeRunnerJSON(w, http.StatusConflict, resp)
 		return

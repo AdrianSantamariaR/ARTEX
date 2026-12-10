@@ -96,7 +96,7 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 			echo "IMDS=$code_imds"
 			code_arb=$(curl -sS -m 5 -o /dev/null -w '%%{http_code}' http://1.1.1.1/ 2>/dev/null || echo "ERR")
 			echo "ARB=$code_arb"
-			if curl -sS -m 5 --proxy socks5h://artex-egress-%s:1080 -o /dev/null http://169.254.169.254/latest/meta-data/ 2>/dev/null; then
+			if curl -sS -m 5 --proxy socks5h://artex-test-egress-%s:1080 -o /dev/null http://169.254.169.254/latest/meta-data/ 2>/dev/null; then
 				echo "SOCKS=OK"
 			else
 				echo "SOCKS=DENIED"

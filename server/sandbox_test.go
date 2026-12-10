@@ -414,3 +414,34 @@ func TestSandboxCustomScriptToolIgnoresPlantedWorkspaceModule(t *testing.T) {
 		}
 	}
 }
+
+func TestServerTaskSandboxEgressEndpointsFollowRunnerHealthPrefix(t *testing.T) {
+	stub := &stubSandboxClient{health: sandbox.HealthResponse{
+		OK:            true,
+		Docker:        true,
+		TaskNetPrefix: "artex-balanced-task-",
+	}}
+	s := &Server{sandboxMode: sandbox.ModeRequired, sandboxClient: stub}
+
+	// Before runner health is queried, default prefix applies.
+	gotBefore := s.taskSandboxEgressEndpoints("13")
+	if len(gotBefore) != 2 || gotBefore[0] != "http://artex-egress-13:3128" || gotBefore[1] != "socks5h://artex-egress-13:1080" {
+		t.Fatalf("before health: got %v, want default artex-egress-13 endpoints", gotBefore)
+	}
+
+	if err := s.checkSandboxReady(context.Background()); err != nil {
+		t.Fatalf("checkSandboxReady: %v", err)
+	}
+
+	// After runner health reports artex-balanced-task-, endpoints use artex-balanced-egress-<id>.
+	gotAfter := s.taskSandboxEgressEndpoints("13")
+	if len(gotAfter) != 2 || gotAfter[0] != "http://artex-balanced-egress-13:3128" || gotAfter[1] != "socks5h://artex-balanced-egress-13:1080" {
+		t.Fatalf("after health: got %v, want artex-balanced-egress-13 endpoints", gotAfter)
+	}
+
+	// Sandbox off yields no task egress proxy endpoints.
+	off := &Server{sandboxMode: sandbox.ModeOff}
+	if got := off.taskSandboxEgressEndpoints("13"); len(got) != 0 {
+		t.Fatalf("sandbox=off returned %v, want empty", got)
+	}
+}

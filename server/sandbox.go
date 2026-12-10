@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -45,6 +46,51 @@ func WithSandbox(client SandboxClient, mode string) Option {
 	}
 }
 
+// WithSandboxNetPrefix seeds the runner's task network prefix (e.g. from the
+// startup Health probe) so per-task egress proxy derived exemptions match
+// multi-instance deployments immediately on boot.
+func WithSandboxNetPrefix(prefix string) Option {
+	return func(s *Server) {
+		s.recordSandboxNetPrefix(prefix)
+	}
+}
+
+func (s *Server) recordSandboxNetPrefix(prefix string) {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		return
+	}
+	s.sandboxNetPrefix.Store(&p)
+}
+
+func (s *Server) initSandboxTargetExemptions() {
+	if s.sandboxMode != sandbox.ModeRequired {
+		return
+	}
+	if s.sandboxNetPrefix.Load() == nil {
+		if p := strings.TrimSpace(os.Getenv(sandbox.EnvTaskNetPrefix)); p != "" {
+			s.recordSandboxNetPrefix(p)
+		}
+	}
+	if s.m != nil && s.m.interceptor != nil {
+		s.m.interceptor.SetTaskDerivedExemptions(s.taskSandboxEgressEndpoints)
+	}
+}
+
+func (s *Server) taskSandboxEgressEndpoints(taskID string) []string {
+	if s.sandboxMode != sandbox.ModeRequired {
+		return nil
+	}
+	prefix := ""
+	if p := s.sandboxNetPrefix.Load(); p != nil {
+		prefix = *p
+	}
+	if prefix == "" {
+		prefix = strings.TrimSpace(os.Getenv(sandbox.EnvTaskNetPrefix))
+	}
+	return sandbox.TaskEgressProxyEndpoints(prefix, taskID)
+}
+
 // LogSandboxOffBanner logs one prominent startup warning when ARTEX_SANDBOX=off
 // is explicitly selected (CONTRACT.md §6).
 func LogSandboxOffBanner() {
@@ -74,6 +120,7 @@ func (s *Server) checkSandboxReady(ctx context.Context) error {
 	if !h.OK || !h.Docker {
 		return fmt.Errorf("cannot start task: %w (health ok=%v docker=%v)", sandbox.ErrDockerUnavailable, h.OK, h.Docker)
 	}
+	s.recordSandboxNetPrefix(h.TaskNetPrefix)
 	return nil
 }
 

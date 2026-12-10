@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -76,23 +77,24 @@ func (i *Interceptor) SetDerivedExemptions(f func() []string) {
 	i.mu.Unlock()
 }
 
+// SetTaskDerivedExemptions installs the function that lists per-task platform
+// endpoints (such as a task's own sandbox egress proxy) as URLs or host:port.
+// Unlike global derived exemptions, these apply only to tool calls belonging to
+// that exact task and never to direct panel connections.
+func (i *Interceptor) SetTaskDerivedExemptions(f func(taskID string) []string) {
+	i.mu.Lock()
+	i.taskDerivedExempt = f
+	i.mu.Unlock()
+}
+
 // proxyPorts are the ports net/http dials for a proxy URL without one, for the
 // schemes schemePorts has no default for.
 var proxyPorts = map[string]int{"socks5": 1080, "socks5h": 1080}
 
-// DerivedExemptions returns the exemptions derived from the configuration, as
-// exact host and port. An endpoint without a port gets the one net/http dials
-// (the scheme's default, 1080 for socks5); one with neither is not listed.
-func (i *Interceptor) DerivedExemptions() []db.TargetExemption {
-	i.mu.RLock()
-	f := i.derivedExempt
-	i.mu.RUnlock()
+func parseDerivedExemptions(raws []string) []db.TargetExemption {
 	out := []db.TargetExemption{}
-	if f == nil {
-		return out
-	}
 	seen := map[string]bool{}
-	for _, raw := range f() {
+	for _, raw := range raws {
 		t, ok := NormalizeTarget(raw)
 		if scheme, _, found := strings.Cut(strings.TrimSpace(raw), "://"); ok && found && t.Port == 0 {
 			t.Port = proxyPorts[strings.ToLower(scheme)]
@@ -104,6 +106,32 @@ func (i *Interceptor) DerivedExemptions() []db.TargetExemption {
 		out = append(out, db.TargetExemption{Host: t.Host, Port: t.Port})
 	}
 	return out
+}
+
+// DerivedExemptions returns the exemptions derived from the configuration, as
+// exact host and port. An endpoint without a port gets the one net/http dials
+// (the scheme's default, 1080 for socks5); one with neither is not listed.
+func (i *Interceptor) DerivedExemptions() []db.TargetExemption {
+	i.mu.RLock()
+	f := i.derivedExempt
+	i.mu.RUnlock()
+	if f == nil {
+		return []db.TargetExemption{}
+	}
+	return parseDerivedExemptions(f())
+}
+
+func (i *Interceptor) taskDerivedExemptions(taskID string) []db.TargetExemption {
+	if taskID == "" {
+		return nil
+	}
+	i.mu.RLock()
+	f := i.taskDerivedExempt
+	i.mu.RUnlock()
+	if f == nil {
+		return nil
+	}
+	return parseDerivedExemptions(f(taskID))
 }
 
 // Exemptions returns the stored exemption list and its digest.
@@ -155,6 +183,17 @@ type exemptions struct {
 	stored     map[string]bool
 	storedName map[string]bool // host as stored
 	digest     string          // of the stored list
+}
+
+func (i *Interceptor) loadExemptionsFor(scope db.TargetScopeRef, direct bool) (exemptions, error) {
+	ex, err := i.loadExemptions()
+	if err != nil || direct || scope.TaskID <= 0 {
+		return ex, err
+	}
+	for _, e := range i.taskDerivedExemptions(strconv.FormatInt(scope.TaskID, 10)) {
+		ex.derived[db.TargetKey(e.Host, e.Port)] = true
+	}
+	return ex, nil
 }
 
 func (i *Interceptor) loadExemptions() (exemptions, error) {
