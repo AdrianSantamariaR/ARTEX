@@ -69,6 +69,9 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 			}
 			gaps := db.BuildCoverageLedger([]db.CoverageEntry{e}, nil, db.CoverageCompleteness{}).Gaps
 			if len(gaps) > 0 {
+				if e.Outcome == db.OutcomeNeedsFollowUp && db.NormalizeCoverageField(e.Reason) == "" {
+					return actool.Text("recorded, but counted as a gap: needs_follow_up (include reason describing what remains to test or what blocked it)"), nil
+				}
 				return actool.Text("recorded, but counted as a gap: " + gaps[0].Kind), nil
 			}
 			return actool.Text("recorded"), nil
@@ -157,7 +160,7 @@ func recordCoverageSchema() map[string]any {
 		"actor":              bounded("optional caller identity or auth state tested (e.g. anon, user_a, admin, app:com.other.package, shell)", db.MaxCoverageActor),
 		"outcome":            map[string]any{"type": "string", "enum": []string{db.OutcomeReported, db.OutcomeNoIssueFound, db.OutcomeRuledOut, db.OutcomeNotApplicable, db.OutcomeNeedsFollowUp}, "description": "result for this surface and risk class"},
 		"evidence":           bounded("required for no_issue_found: a fact id, intent id or traffic id that shows the test", db.MaxCoverageEvidence),
-		"reason":             bounded("required for ruled_out and not_applicable: why", db.MaxCoverageReason),
+		"reason":             bounded("required for ruled_out and not_applicable; strongly recommended for needs_follow_up (what remains to test or what blocked it)", db.MaxCoverageReason),
 		"discovery_artifact": artifact,
 	}, "surface", "risk_area", "outcome")
 }
@@ -165,6 +168,7 @@ func recordCoverageSchema() map[string]any {
 const (
 	legacyRecordCoverageDescription  = "Record what you examined on a surface for one risk class (use the goal's vulnclass as risk_area when it applies), including negative results, so an absent finding is never read as a clean target."
 	legacyRecordCoverageRiskAreaDesc = "risk class, e.g. sqli, xss, idor"
+	legacyRecordCoverageReasonDesc   = "required for ruled_out and not_applicable: why"
 )
 
 // Keep stored annotations while repairing the fixed handler's input structure.
@@ -174,8 +178,9 @@ func repairCoverageSchema(stored map[string]any) map[string]any {
 	for name, field := range schema["properties"].(map[string]any) {
 		previous, _ := old[name].(map[string]any)
 		if desc, ok := previous["description"].(string); ok && strings.TrimSpace(desc) != "" && name != "discovery_artifact" {
-			if name == "risk_area" && desc == legacyRecordCoverageRiskAreaDesc {
-				// Upgrade the legacy default parameter text to canonical-class guidance.
+			if (name == "risk_area" && desc == legacyRecordCoverageRiskAreaDesc) ||
+				(name == "reason" && desc == legacyRecordCoverageReasonDesc) {
+				// Upgrade legacy default parameter text while preserving custom operator overrides.
 			} else {
 				field.(map[string]any)["description"] = desc
 			}
@@ -211,16 +216,37 @@ func (t *ToolSet) coverageLedgerBlock(wrapup bool, env dataEnvelope) string {
 }
 
 const (
-	plannerLedgerTopGaps = 3
-	plannerWrapupMaxGaps = 25
+	plannerLedgerTopGaps      = 8
+	plannerWrapupMaxGaps      = 25
+	plannerGapReasonMaxRunes  = 120
 )
 
 // coverageLedgerField is the envelope field name of the ledger's gap lines.
 const coverageLedgerField = "coverage_ledger"
 
+func truncateCoverageRunes(s string, max int) string {
+	if max <= 0 || s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
+}
+
 func renderCoverageLedger(l *db.CoverageLedger, wrapup bool, env dataEnvelope) string {
 	if l == nil {
 		return ""
+	}
+	type gapKey struct{ surface, riskArea, vector string }
+	reasons := make(map[gapKey]string, len(l.Entries))
+	for _, e := range l.Entries {
+		if e.Outcome == db.OutcomeNeedsFollowUp {
+			if r := db.NormalizeCoverageField(e.Reason); r != "" {
+				reasons[gapKey{e.Surface, e.RiskArea, e.Vector}] = r
+			}
+		}
 	}
 	gapLines := func(limit int) string {
 		lines := make([]string, 0, limit)
@@ -228,7 +254,13 @@ func renderCoverageLedger(l *db.CoverageLedger, wrapup bool, env dataEnvelope) s
 			if i == limit {
 				break
 			}
-			lines = append(lines, "- "+g.String())
+			line := "- " + g.String()
+			if g.Kind == db.GapNeedsFollowUp {
+				if r := reasons[gapKey{g.Surface, g.RiskArea, g.Vector}]; r != "" {
+					line += " — " + truncateCoverageRunes(r, plannerGapReasonMaxRunes)
+				}
+			}
+			lines = append(lines, line)
 		}
 		return env.wrap(coverageLedgerField, strings.Join(lines, "\n"))
 	}

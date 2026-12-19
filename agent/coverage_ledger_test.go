@@ -45,8 +45,13 @@ func TestRecordCoverageDisabledPassthrough(t *testing.T) {
 func TestRenderCoverageLedger(t *testing.T) {
 	gapsOnly := db.BuildCoverageLedger(nil, []string{"sqli"}, db.CoverageCompleteness{})
 	mixed := db.BuildCoverageLedger([]db.CoverageEntry{
-		{Surface: "/a", RiskArea: "xss", Outcome: db.OutcomeNeedsFollowUp},
+		{Surface: "/a", RiskArea: "xss", Outcome: db.OutcomeNeedsFollowUp, Reason: "CSP bypass on callback pending"},
 		{Surface: "/b", RiskArea: "idor", Outcome: db.OutcomeRuledOut},
+		{Surface: "/c1", RiskArea: "ssrf", Outcome: db.OutcomeNeedsFollowUp},
+		{Surface: "/c2", RiskArea: "ssrf", Outcome: db.OutcomeNeedsFollowUp},
+		{Surface: "/c3", RiskArea: "ssrf", Outcome: db.OutcomeNeedsFollowUp},
+		{Surface: "/c4", RiskArea: "ssrf", Outcome: db.OutcomeNeedsFollowUp},
+		{Surface: "/c5", RiskArea: "ssrf", Outcome: db.OutcomeNeedsFollowUp},
 		{Surface: "/c", RiskArea: "rce", Vector: "deeplink", Outcome: db.OutcomeNoIssueFound},
 		{Surface: "/d", RiskArea: "ssrf", Outcome: db.OutcomeNoIssueFound, Evidence: "fact 3"},
 	}, []string{"sqli"}, db.CoverageCompleteness{})
@@ -60,9 +65,9 @@ func TestRenderCoverageLedger(t *testing.T) {
 		{"no entries: no planner line", gapsOnly, false, nil, []string{"Coverage ledger"}},
 		{"no ledger", nil, true, nil, []string{"Coverage ledger"}},
 		{"counters and top gaps", mixed, false,
-			[]string{"entries 4", "no_issue_found 2", "gaps 4", "unrecorded_risk_class sqli", "…"}, []string{"rce"}},
+			[]string{"entries 9", "no_issue_found 2", "gaps 9", "unrecorded_risk_class sqli", "CSP bypass on callback pending", "…"}, []string{"rce"}},
 		{"wrap-up lists every gap", mixed, true,
-			[]string{"remaining gaps at wrap-up (4)", "- unrecorded_risk_class sqli", "- missing_evidence /c rce [vector=deeplink]"}, nil},
+			[]string{"remaining gaps at wrap-up (9)", "- unrecorded_risk_class sqli", "- missing_evidence /c rce [vector=deeplink]", "CSP bypass on callback pending"}, nil},
 		{"wrap-up lists unrecorded classes without entries", gapsOnly, true, []string{"- unrecorded_risk_class sqli"}, nil},
 	}
 	for _, c := range cases {
@@ -92,7 +97,7 @@ func TestRenderCoverageLedgerInjection(t *testing.T) {
 	if strings.ContainsAny(surface, "\r\n\t") {
 		t.Fatalf("surface not one line: %q", surface)
 	}
-	l := db.BuildCoverageLedger([]db.CoverageEntry{{Surface: surface, RiskArea: "sqli", Outcome: db.OutcomeNeedsFollowUp}}, nil, db.CoverageCompleteness{})
+	l := db.BuildCoverageLedger([]db.CoverageEntry{{Surface: surface, RiskArea: "sqli", Outcome: db.OutcomeNeedsFollowUp, Reason: surface}}, nil, db.CoverageCompleteness{})
 	for _, wrapup := range []bool{false, true} {
 		env := newDataEnvelope()
 		got := renderCoverageLedger(l, wrapup, env)
@@ -475,5 +480,38 @@ func TestRecordCoverageValidatesAutoSummaryGeneratedEvidencePG(t *testing.T) {
 	}
 	if n, err := d.Assets().CoverageEntryCount(task.ID); err != nil || n != 1 {
 		t.Fatalf("expected 1 coverage_ledger row after valid auto-summary, got n=%d err=%v", n, err)
+	}
+}
+
+func TestRepairCoverageSchemaUpgradesLegacyReasonAndTruncateRunes(t *testing.T) {
+	// Legacy stored reason description is upgraded to the new needs_follow_up guidance.
+	repaired := repairCoverageSchema(map[string]any{
+		"properties": map[string]any{
+			"reason": map[string]any{"description": legacyRecordCoverageReasonDesc},
+		},
+	})
+	props := repaired["properties"].(map[string]any)
+	gotDesc := props["reason"].(map[string]any)["description"].(string)
+	if !strings.Contains(gotDesc, "needs_follow_up") {
+		t.Fatalf("legacy reason desc not upgraded: %q", gotDesc)
+	}
+	// Custom operator override is preserved.
+	custom := repairCoverageSchema(map[string]any{
+		"properties": map[string]any{
+			"reason": map[string]any{"description": "custom operator guidance"},
+		},
+	})
+	if got := custom["properties"].(map[string]any)["reason"].(map[string]any)["description"].(string); got != "custom operator guidance" {
+		t.Fatalf("custom reason desc lost: %q", got)
+	}
+	// truncateCoverageRunes edge cases.
+	if got := truncateCoverageRunes("abc", 0); got != "" {
+		t.Fatalf("max=0: %q", got)
+	}
+	if got := truncateCoverageRunes("abc", 1); got != "…" {
+		t.Fatalf("max=1: %q", got)
+	}
+	if got := truncateCoverageRunes("áéíóú", 4); got != "áéí…" {
+		t.Fatalf("multibyte: %q", got)
 	}
 }
