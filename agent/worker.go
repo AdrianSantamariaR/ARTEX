@@ -64,18 +64,21 @@ type Worker struct {
 	findingRecorder FindingRecorder
 	// triage is the advisory decision-model client for closed-list judgements,
 	// handed to the per-run ToolSet (see agent/triage.go). nil = off.
-	triage      TriageClient
-	prov        llm.Provider
-	model       string
-	workDir     string
-	proxyAddr   string
-	proxyCACert string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
-	gateTraffic GateTrafficLookup // optional traffic lookup for constant-gate detector
-	webSearch   WebSearchOpts     // web_search tool backend selection (off by default)
-	tx          *transcript.Store // raw LLM conversation persistence (nil = off)
-	window      int               // context window in tokens (for compaction)
-	windowFn    func() int        // optional dynamic task-chain minimum
-	maxTurns    int               // max agent turns per run (0 = unlimited)
+	triage       TriageClient
+	prov         llm.Provider
+	model        string
+	workDir      string
+	proxyAddr    string
+	proxyCACert  string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
+	gateTraffic  GateTrafficLookup // optional traffic lookup for constant-gate detector
+	wireRecorder WireRecorder      // raw HTTP exchange recorder (nil = unavailable)
+	wireRuntime  WireRuntime       // live recorder/proxy resolver for wire tools (overrides static)
+	wireProxy    string            // operator global egress proxy for wire tools (empty = direct)
+	webSearch    WebSearchOpts     // web_search tool backend selection (off by default)
+	tx           *transcript.Store // raw LLM conversation persistence (nil = off)
+	window       int               // context window in tokens (for compaction)
+	windowFn     func() int        // optional dynamic task-chain minimum
+	maxTurns     int               // max agent turns per run (0 = unlimited)
 	// runTimeout is the wall-clock budget for the main exploration of one intent
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
@@ -224,6 +227,16 @@ func (w *Worker) SetFactTraffic(FactTrafficLookup) {}
 // SetGateTraffic wires the optional traffic lookup used by the constant-gate detector.
 func (w *Worker) SetGateTraffic(l GateTrafficLookup) { w.gateTraffic = l }
 
+// SetWireRecorder wires the task traffic store used by RawHTTP and RaceHTTP.
+func (w *Worker) SetWireRecorder(r WireRecorder) { w.wireRecorder = r }
+
+// SetWireUpstreamProxy sets the operator's global egress proxy for wire tools.
+func (w *Worker) SetWireUpstreamProxy(proxy string) { w.wireProxy = strings.TrimSpace(proxy) }
+
+// SetWireRuntime installs a live resolver so proxy/recorder changes revoke the
+// authority of a wire-enabled run without rebuilding the Worker instance.
+func (w *Worker) SetWireRuntime(rt WireRuntime) { w.wireRuntime = rt }
+
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 
@@ -320,6 +333,11 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 **Mutation lease conflicts (stateful targets)**: if a mutating tool returns a per-host mutation lease conflict, NEVER use sleep in Bash to wait; call lease_status or wait_for_lease (which waits server-side), do read-only work on the host while waiting, or report blocked if it stays stuck.
 
 **Budget discipline (the deadline contract)**: your run has a step budget and a wall-clock budget. Before starting any command or probe, check it can finish well within what remains; never start work whose timeout can outlive the remaining budget — prefer the smaller variant that lands. When the budget is nearly spent or the wrap-up signal arrives, stop opening new work and land everything already collected (facts first, then findings): a result that exists only in your head is lost.
+
+**Falsification-first and mutation budget**:
+- **Falsification-first**: before any multi-step exploitation chain, run a minimal single-variable differential probe (baseline vs probe on the same endpoint, recording both exchange_id values) to prove that the input actually controls downstream behavior.
+- **Mutation budget**: after 3 consecutive mutations of the same hypothesis with no observable state change (status, structure, headers, cookies, redirect, or field delta), stop syntactic variants on that axis, record the falsified constraint, and pivot. Check whether an intermediate client or proxy normalizes the HTTP framing, or whether the condition requires concurrent requests.
+- **Mandatory oracle and structured identifiers**: never run a loop of more than 20 requests against the same endpoint without first stating the measurable oracle you expect. Decompose structured identifiers (timestamp, random, or hex counter segments) and prefer direct calculation or binary search when an ordering or distance clue exists.
 
 After completing this intent, summarize in one sentence what you did and which facts you wrote back.
 
@@ -486,7 +504,7 @@ func workerSystemParts(proxyAddr, caCert, dataDir, runDir string) (staticPart, d
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	staticPart = body + untrustedContentTail(body) + workerTrafficBlock(caCert != "")
+	staticPart = body + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + workerDebriefBlock()
 	dynamicHead = workerArtifactSpec(runDir) + noiseProfileBlock()
 	return staticPart, dynamicHead
 }
@@ -673,6 +691,12 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 }
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+	if w.wireRuntime != nil {
+		ctx = WithWireRuntime(ctx, w.wireRuntime)
+	} else if w.wireRecorder != nil {
+		ctx = WithWireRecorder(ctx, w.wireRecorder)
+		ctx = WithWireUpstreamProxy(ctx, w.wireProxy)
+	}
 	tsx := NewToolSet(ts, name)
 	if turboFromContext(ctx) && !gateConstantEnvExplicit() {
 		tsx.SetGateConstantStrict(false)
@@ -704,6 +728,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	base := append(tsx.DropUnconfiguredGhidraTools(tsx.DropCoverageTools(tsx.WorkerTools())), w.extraTools...)
+	base = withWireTools(ctx, tsx, base)
 	// The worker deliberately gets no MultiEdit/Glob/Grep: precise file edits use Edit,
 	// searching goes through Bash(grep/find) — narrowing the tool surface and reducing
 	// low-value calls. The rest of the SDK default tools (Read/Write/Edit/LS/Bash/Sleep)
@@ -877,6 +902,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	intentID := intent.ID
 	emitWrap := func(r db.Activity) {
+		if r.Kind == "result" {
+			r = attachDebriefMetadata(ctx, taskID, w.findingRecorder, r)
+		}
 		if emit != nil {
 			r.NodeID, r.Worker = &intentID, name
 			emit(r)
