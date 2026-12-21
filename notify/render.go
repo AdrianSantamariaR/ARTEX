@@ -2,6 +2,7 @@ package notify
 
 import (
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -83,15 +84,24 @@ func TruncateRunes(s string, max int) string {
 // handle quotes inside attributes, comments, and self-closing tags — complexity
 // out of proportion to the benefit.
 func TruncateHTML(s string, max int) string {
-	runes := []rune(s)
-	if max <= 0 || len(runes) <= max {
+	return truncateHTML(s, max, runeSize, runePrefix)
+}
+
+// truncateHTMLUTF16 is TruncateHTML measured and cut in UTF-16 code units, the
+// unit Telegram counts its message limit in.
+func truncateHTMLUTF16(s string, max int) string {
+	return truncateHTML(s, max, utf16Size, utf16Prefix)
+}
+
+func truncateHTML(s string, max int, size func(string) int, prefix func(string, int) string) string {
+	if max <= 0 || size(s) <= max {
 		return s
 	}
 	suffix := ellipsis
 	if max <= 1 {
 		suffix = ""
 	}
-	cut := string(runes[:max-utf8.RuneCountInString(suffix)])
+	cut := prefix(s, max-size(suffix))
 	// If the tail is a fragment starting with `<` (no `>` after the last `<`),
 	// back off to before the `<`. Likewise, if the tail is a cut HTML entity
 	// (e.g. `&amp;` cut into `&amp`), back off as well. An entity fragment can
@@ -153,11 +163,51 @@ func packItemCount(items []Item, maxSize, reserve int, footer string, size func(
 	return len(items)
 }
 
-// byteSize / runeSize are the two measuring conventions for packItemCount, given
-// names so call sites do not sprout bare func(s string) int closures that hide
-// which convention is in use.
+// byteSize / runeSize / utf16Size are the measuring conventions for
+// packItemCount, given names so call sites do not sprout bare func(s string)
+// int closures that hide which convention is in use. utf16Size matches
+// Telegram's limit, which counts UTF-16 code units: characters outside the BMP
+// (most emoji) take two units.
 func byteSize(s string) int { return len(s) }
 func runeSize(s string) int { return utf8.RuneCountInString(s) }
+
+func utf16Size(s string) int {
+	n := 0
+	for _, r := range s {
+		// range yields U+FFFD for invalid UTF-8, so RuneLen is 1 or 2 here.
+		n += utf16.RuneLen(r)
+	}
+	return n
+}
+
+// runePrefix returns the first max characters of s.
+func runePrefix(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
+}
+
+// utf16Prefix returns the longest prefix of s that fits in max UTF-16 code
+// units, never splitting a surrogate pair.
+func utf16Prefix(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	used := 0
+	for i, r := range s {
+		w := utf16.RuneLen(r)
+		if used+w > max {
+			return s[:i]
+		}
+		used += w
+	}
+	return s
+}
 
 // assetLine renders an asset list into one line of display text; when there are
 // more than limit assets, the rest are omitted and their count is noted. A

@@ -123,7 +123,7 @@ func telegramHTML(m Message) (string, int) {
 		// Each line is measured as it is written below: escaped, with its
 		// newline. Measuring the raw line let an escaped digest outgrow the
 		// budget, and TruncateHTML then cut items that were counted as sent.
-		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedRunes, footer, runeSize, func(it Item, idx int) string {
+		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedRunes, footer, utf16Size, func(it Item, idx int) string {
 			return "\n" + telegramEscape(telegramBatchLine(it, idx+1, lim))
 		})
 		items := m.Items[:kept]
@@ -159,12 +159,12 @@ func telegramHTML(m Message) (string, int) {
 // The escaped body uses only non-nested bold tags. TruncateHTML avoids
 // partial tags and entities, but a cut can still leave a complete <b> open.
 func telegramFit(body, footer string) string {
-	budget := telegramTextLimit - runeSize(footer)
-	cut := TruncateHTML(body, budget)
+	budget := telegramTextLimit - utf16Size(footer)
+	cut := truncateHTMLUTF16(body, budget)
 	if open := strings.LastIndex(cut, "<b>"); open > strings.LastIndex(cut, "</b>") {
 		if open == 0 {
 			// The title alone exceeds the budget. Leave room to close it.
-			cut = TruncateHTML(body, budget-len("</b>")) + "</b>"
+			cut = truncateHTMLUTF16(body, budget-utf16Size("</b>")) + "</b>"
 		} else {
 			// Omit a partial field label and its leading newline.
 			cut = strings.TrimSuffix(cut[:open], "\n")
@@ -184,7 +184,7 @@ func telegramFooter(url, label string) string {
 		return ""
 	}
 	footer := fmt.Sprintf("\n\n<a href=\"%s\">%s</a>", telegramEscapeAttr(url), label)
-	if runeSize(footer) > telegramTextLimit-telegramReservedRunes {
+	if utf16Size(footer) > telegramTextLimit-telegramReservedRunes {
 		return ""
 	}
 	return footer
