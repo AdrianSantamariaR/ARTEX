@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/harness"
@@ -463,7 +464,7 @@ func TestCacheAwareSummaryRequestPairsToolsAndDedupesReminder(t *testing.T) {
 		}},
 	}
 	got, stopReason, toolUse, err := runCacheSafeSummary(context.Background(), prov, snap, msgs, 8000, false)
-	if err != nil || toolUse || isTruncatedSummaryStopReason(stopReason) {
+	if err != nil || toolUse || isRejectedSummaryStopReason(stopReason) {
 		t.Fatalf("runCacheSafeSummary = (%q, stopReason=%q, toolUse=%v, err=%v)", got, stopReason, toolUse, err)
 	}
 	if got != "<summary>paired</summary>" {
@@ -916,6 +917,280 @@ func (p *stopReasonProvider) Stream(_ context.Context, req llm.CompletionRequest
 				return
 			}
 		}
-		yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: sr}, nil)
+		for _, b := range msg.Content {
+			if b.Type != llm.BlockToolUse {
+				continue
+			}
+			if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: b.ID, ToolName: b.Name}, nil) {
+				return
+			}
+			if len(b.Input) > 0 {
+				if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: string(b.Input)}, nil) {
+					return
+				}
+			}
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: sr}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+// TestCacheAwareCompactorWorksWithSideCaptureBothModes verifies that when
+// attachSideCapture pre-binds opts.Deps.CallModel / CallModelSync before
+// newSession runs, installCacheAwareCompactor still captures the live prefix
+// for the cache-safe summary fork AND summary calls never overwrite or publish
+// side-question checkpoints.
+func TestCacheAwareCompactorWorksWithSideCaptureBothModes(t *testing.T) {
+	for _, nonStreaming := range []bool{false, true} {
+		mode := "stream"
+		if nonStreaming {
+			mode = "complete"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(CacheAwareCompactionEnv, "1")
+			var pubMu sync.Mutex
+			var published []sidequestion.Snapshot
+			ctx := sidequestion.WithPublisher(t.Context(), func(s sidequestion.Snapshot) {
+				pubMu.Lock()
+				published = append(published, s)
+				pubMu.Unlock()
+			})
+			ctx = WithRunInfo(ctx, RunInfo{TaskID: 7, ExplorationID: 11, IntentID: 19, SessionID: "exp11-worker-i19"})
+
+			var callsMu sync.Mutex
+			var summaryReqs []llm.CompletionRequest
+			rawProv := &stopReasonProvider{
+				fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+					return llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock("live-ok")},
+					}, "end_turn", nil
+				},
+			}
+			// Intercept at provider level to inspect summary calls separately.
+			inspectProv := &callKindRecordingProvider{
+				inner: rawProv,
+				onCall: func(callCtx context.Context, req llm.CompletionRequest) (llm.Message, string, bool) {
+					if llmrec.CallKindFrom(callCtx) == "summary" {
+						callsMu.Lock()
+						summaryReqs = append(summaryReqs, req)
+						callsMu.Unlock()
+						return llm.Message{
+							Role:    llm.RoleAssistant,
+							Content: []llm.ContentBlock{llm.TextBlock("<analysis>ok</analysis><summary>forked-ok</summary>")},
+						}, "end_turn", true
+					}
+					return llm.Message{}, "", false
+				},
+			}
+			bound := sidequestion.Bind(inspectProv, sidequestion.Model{ProfileID: 1, Name: "test-prof", Model: "test-model"})
+
+			opts := agentcore.Options{
+				Provider:               bound,
+				SystemPrompt:           []string{"STATIC_SIDE_SYS"},
+				DynamicBoundary:        1,
+				Tools:                  nil,
+				NonStreaming:           nonStreaming,
+				DisableBackgroundTasks: true,
+				Compaction:             &compaction.Config{ContextWindow: 100000, MaxOutputTokens: 4096, KeepRecent: 2},
+			}
+			ctx = attachSideCapture(ctx, &opts)
+			installCacheAwareCompactor(&opts)
+
+			// Trigger a live call through opts.Deps (exactly as Norma's harness does
+			// when Deps.CallModel / CallModelSync are pre-bound by attachSideCapture).
+			liveReq := llm.CompletionRequest{
+				System:          []string{"STATIC_SIDE_SYS"},
+				DynamicBoundary: 1,
+				Tools:           []llm.ToolSchema{{Name: "Bash"}},
+				Messages: []llm.Message{
+					llm.UserText("<system-reminder>\nToday's date is 2026-12-21.\nINTENT</system-reminder>"),
+					llm.UserText("start"),
+				},
+			}
+			if nonStreaming {
+				if _, _, _, err := opts.Deps.CallModelSync(ctx, liveReq); err != nil {
+					t.Fatalf("CallModelSync: %v", err)
+				}
+			} else {
+				for _, err := range opts.Deps.CallModel(ctx, liveReq) {
+					if err != nil {
+						t.Fatalf("CallModel: %v", err)
+					}
+				}
+			}
+
+			pubMu.Lock()
+			pubBeforeSummary := len(published)
+			pubMu.Unlock()
+			if pubBeforeSummary == 0 {
+				t.Fatalf("expected side-question publisher to receive live snapshots")
+			}
+
+			// Now force auto-compaction via the installed cacheAwareCompactor; it must
+			// hit the cache-safe fork (exact live System + Tools), NOT cold fallback.
+			comp := opts.Compactor.(*cacheAwareCompactor)
+			out := comp.Pre(ctx, convPlainConversation(12), comp.autoThreshold())
+			if got := countBoundaries(out); got != 1 {
+				t.Fatalf("boundaries after auto-compact = %d, want 1", got)
+			}
+
+			callsMu.Lock()
+			gotSummaries := append([]llm.CompletionRequest(nil), summaryReqs...)
+			callsMu.Unlock()
+			if len(gotSummaries) != 1 {
+				t.Fatalf("summary calls = %d, want 1 (forked only, no cold fallback)", len(gotSummaries))
+			}
+			if len(gotSummaries[0].System) != 1 || gotSummaries[0].System[0] != "STATIC_SIDE_SYS" ||
+				len(gotSummaries[0].Tools) != 1 || gotSummaries[0].Tools[0].Name != "Bash" {
+				t.Fatalf("summary did not reuse live cached prefix: system=%v tools=%v", gotSummaries[0].System, gotSummaries[0].Tools)
+			}
+
+			pubMu.Lock()
+			pubAfterSummary := len(published)
+			pubMu.Unlock()
+			if pubAfterSummary != pubBeforeSummary {
+				t.Fatalf("summary call polluted side-question checkpoints: published %d -> %d", pubBeforeSummary, pubAfterSummary)
+			}
+		})
+	}
+}
+
+type callKindRecordingProvider struct {
+	inner  llm.Provider
+	onCall func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, bool)
+}
+
+func (p *callKindRecordingProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if p.onCall != nil {
+		if msg, sr, handled := p.onCall(ctx, req); handled {
+			return msg, sr, llm.Usage{InputTokens: 20, OutputTokens: 10}, nil
+		}
+	}
+	return p.inner.Complete(ctx, req)
+}
+
+func (p *callKindRecordingProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	if p.onCall != nil {
+		if msg, sr, handled := p.onCall(ctx, req); handled {
+			return func(yield func(llm.StreamEvent, error) bool) {
+				if txt := msg.Text(); txt != "" {
+					if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: txt}, nil) {
+						return
+					}
+				}
+				if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: sr, Usage: llm.Usage{InputTokens: 20, OutputTokens: 10}}, nil) {
+					return
+				}
+				yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+			}
+		}
+	}
+	return p.inner.Stream(ctx, req)
+}
+
+// TestCacheAwareSummarizerRejectsBadFallbacksAndRefusals verifies that empty
+// <summary></summary>, unclosed tags, max_tokens, refusal/content_filter, and
+// abruptly ended streams are rejected on BOTH the primary fork and Norma's
+// fallback so working history is never replaced with unusable text, while
+// overflow PTL retry in the fallback remains intact.
+func TestCacheAwareSummarizerRejectsBadFallbacksAndRefusals(t *testing.T) {
+	badCases := []struct {
+		name       string
+		text       string
+		stopReason string
+		noTerminal bool
+	}{
+		{"empty_summary_tag", "<summary></summary>", "end_turn", false},
+		{"unclosed_analysis", "<analysis>partial reasoning...", "end_turn", false},
+		{"unclosed_summary", "<summary>partial summary...", "end_turn", false},
+		{"max_tokens_stop", "<summary>cut off</summary>", "max_tokens", false},
+		{"refusal_stop", "I cannot summarize that.", "refusal", false},
+		{"content_filter_stop", "blocked", "content_filter", false},
+		{"abrupt_stream_eof", "<summary>ok</summary>", "", true},
+	}
+
+	for _, nonStreaming := range []bool{false, true} {
+		mode := "stream"
+		if nonStreaming {
+			mode = "complete"
+		}
+		for _, tc := range badCases {
+			if nonStreaming && tc.noTerminal {
+				continue
+			}
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				snapProv := &prefixSnapshotProvider{}
+				snapProv.capture(context.Background(), llm.CompletionRequest{
+					System: []string{"SYS"}, Tools: []llm.ToolSchema{{Name: "Bash"}},
+				})
+				badProv := &rawStreamProvider{
+					text:       tc.text,
+					stopReason: tc.stopReason,
+					noTerminal: tc.noTerminal,
+				}
+				sum := newCacheSafeSummarizer(badProv, snapProv, compaction.Config{MaxOutputTokens: 4096}, nonStreaming)
+				if got, err := sum(context.Background(), convPlainConversation(4)); err == nil || got != "" {
+					t.Fatalf("bad summary (%s) was accepted: got=%q err=%v", tc.name, got, err)
+				}
+			})
+		}
+	}
+
+	// Verify overflow PTL retry still works through validatingSummaryProvider.
+	t.Run("fallback_preserves_ptl_overflow_retry", func(t *testing.T) {
+		var calls atomic.Int32
+		ptlProv := &stopReasonProvider{
+			fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+				if calls.Add(1) <= 2 {
+					return llm.Message{}, "", errors.New("prompt is too long: 310000 tokens > 200000 maximum")
+				}
+				return llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.TextBlock("<analysis>ok</analysis><summary>recovered after PTL</summary>")},
+				}, "end_turn", nil
+			},
+		}
+		snapProv := &prefixSnapshotProvider{}
+		snapProv.capture(context.Background(), llm.CompletionRequest{
+			System: []string{"SYS"}, Tools: []llm.ToolSchema{{Name: "Bash"}},
+		})
+		sum := newCacheSafeSummarizer(ptlProv, snapProv, compaction.Config{MaxOutputTokens: 4096}, true)
+		got, err := sum(context.Background(), convPlainConversation(10))
+		if err != nil {
+			t.Fatalf("PTL overflow retry failed: %v", err)
+		}
+		if !strings.Contains(got, "recovered after PTL") {
+			t.Fatalf("unexpected summary after PTL retry: %q", got)
+		}
+	})
+}
+
+type rawStreamProvider struct {
+	text       string
+	stopReason string
+	noTerminal bool
+}
+
+func (p *rawStreamProvider) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(p.text)}}, p.stopReason, llm.Usage{}, nil
+}
+
+func (p *rawStreamProvider) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if p.text != "" {
+			if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: p.text}, nil) {
+				return
+			}
+		}
+		if p.noTerminal {
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: p.stopReason}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
 	}
 }

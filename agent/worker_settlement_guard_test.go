@@ -141,16 +141,73 @@ func TestSettlementGuardProviderNeverFalseTriggers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var settling atomic.Bool
 			p := wrapSettlementGuardProvider(&captureReqProvider{}, &settling, settle)
-			// Simulate two turns so seenModel is already true on the second check.
-			for range p.Stream(t.Context(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("launch")}}) {
+			guard := p.(*settlementGuardProvider)
+			bashTools := []llm.ToolSchema{{Name: "Bash"}}
+			// First live tool-bearing request opens seenModel once it completes.
+			for range p.Stream(t.Context(), llm.CompletionRequest{Tools: bashTools, Messages: []llm.Message{llm.UserText("launch")}}) {
 			}
-			for range p.Stream(t.Context(), llm.CompletionRequest{Messages: tc.msgs}) {
+			if !guard.seenModel.Load() {
+				t.Fatalf("expected first live request to open seenModel gate")
+			}
+			for range p.Stream(t.Context(), llm.CompletionRequest{Tools: bashTools, Messages: tc.msgs}) {
 			}
 			if settling.Load() {
 				t.Fatalf("settlement guard false-triggered on %s", tc.name)
 			}
 		})
 	}
+
+	// If Turn 1 on a resumed session overflows (returns an error), reactive
+	// compaction runs a summary call and Turn 1 is retried with the same
+	// "Continue." user message. seenModel must stay false across the failed
+	// attempt so the retried Turn 1 never false-triggers even when a custom
+	// wrap-up prompt equals "Continue.".
+	t.Run("resumed_turn1_overflow_retry_does_not_false_trigger", func(t *testing.T) {
+		var settling atomic.Bool
+		var calls atomic.Int32
+		errProv := &stopReasonProvider{
+			fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+				if calls.Add(1) == 1 {
+					return llm.Message{}, "", fmt.Errorf("prompt is too long")
+				}
+				return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("ok")}}, "end_turn", nil
+			},
+		}
+		p := wrapSettlementGuardProvider(errProv, &settling, &harness.Settlement{Prompt: "Continue."})
+		bashTools := []llm.ToolSchema{{Name: "Bash"}}
+		resumedMsgs := []llm.Message{
+			llm.UserText("launch"),
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("prior work")}},
+			llm.UserText("Continue."),
+		}
+		// Failed Turn 1 attempt:
+		for _, err := range p.Stream(t.Context(), llm.CompletionRequest{Tools: bashTools, Messages: resumedMsgs}) {
+			if err != nil {
+				break
+			}
+		}
+		if settling.Load() {
+			t.Fatalf("failed Turn 1 armed settlement")
+		}
+		// Retried Turn 1 after reactive compaction:
+		for _, err := range p.Stream(t.Context(), llm.CompletionRequest{Tools: bashTools, Messages: resumedMsgs}) {
+			if err != nil {
+				t.Fatalf("retried Turn 1 error: %v", err)
+			}
+		}
+		if settling.Load() {
+			t.Fatalf("retried Turn 1 after overflow false-triggered settlement")
+		}
+		// Turn 2 with the actual settlement prompt now arms settlement:
+		for _, err := range p.Stream(t.Context(), llm.CompletionRequest{Tools: bashTools, Messages: resumedMsgs}) {
+			if err != nil {
+				t.Fatalf("Turn 2 error: %v", err)
+			}
+		}
+		if !settling.Load() {
+			t.Fatalf("Turn 2 settlement prompt did not arm settlement")
+		}
+	})
 
 	// A tool-less compaction summarizer call before turn 1 must NOT flip
 	// seenModel, so a resumed "Continue." turn still never arms settlement even
@@ -519,5 +576,168 @@ func TestWorkerSettlementToolsStable(t *testing.T) {
 	}
 	if !foundSettlement {
 		t.Fatalf("settlement turn request missing settlement prompt")
+	}
+}
+
+// TestSettlementShimWithRealNOARefusesBash verifies end-to-end that when real
+// NOA projection appends `<noa-ref .../>` tags to user messages (including the
+// settlement prompt), settlementGuardProvider still normalizes the ref tag,
+// arms settling, and settlementToolBlockHook refuses Bash while keeping
+// req.Tools byte-identical.
+func TestSettlementShimWithRealNOARefusesBash(t *testing.T) {
+	for _, nonStreaming := range []bool{false, true} {
+		name := "stream"
+		if nonStreaming {
+			name = "complete"
+		}
+		t.Run(name, func(t *testing.T) {
+			var bashExecs atomic.Int32
+			bashTool := actool.Build(actool.Spec{
+				Name:        "Bash",
+				Description: "test bash",
+				Schema:      map[string]any{"type": "object", "properties": map[string]any{"command": map[string]any{"type": "string"}}},
+				Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+					return permission.Allowed()
+				},
+				Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+					bashExecs.Add(1)
+					return actool.Text("ok"), nil
+				},
+			})
+
+			settle := &harness.Settlement{
+				Prompt:   "NOA_SETTLE_PROMPT: write back only, no commands.",
+				MaxTurns: 2,
+			}
+			var settling atomic.Bool
+			var reqMu sync.Mutex
+			var reqs []llm.CompletionRequest
+			var callNum atomic.Int32
+			baseProv := &stopReasonProvider{
+				fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+					reqMu.Lock()
+					reqs = append(reqs, req)
+					reqMu.Unlock()
+					switch callNum.Add(1) {
+					case 1:
+						return llm.Message{
+							Role: llm.RoleAssistant,
+							Content: []llm.ContentBlock{{
+								Type:  llm.BlockToolUse,
+								ID:    "t1",
+								Name:  "Bash",
+								Input: json.RawMessage(`{"command":"echo turn1"}`),
+							}},
+						}, "tool_use", nil
+					case 2:
+						// Settlement turn: attempt Bash; hook must refuse it.
+						return llm.Message{
+							Role: llm.RoleAssistant,
+							Content: []llm.ContentBlock{{
+								Type:  llm.BlockToolUse,
+								ID:    "t2",
+								Name:  "Bash",
+								Input: json.RawMessage(`{"command":"echo forbidden"}`),
+							}},
+						}, "tool_use", nil
+					default:
+						return llm.Message{
+							Role:    llm.RoleAssistant,
+							Content: []llm.ContentBlock{llm.TextBlock("settled")},
+						}, "end_turn", nil
+					}
+				},
+			}
+
+			opts := agentcore.Options{
+				Provider:               wrapSettlementGuardProvider(baseProv, &settling, settle),
+				SystemPrompt:           []string{"STATIC_SYS", "VOLATILE_LESSONS"},
+				DynamicBoundary:        1,
+				Tools:                  []actool.CoreTool{bashTool},
+				PermissionMode:         permission.ModeBypass,
+				MaxTurns:               1,
+				Settlement:             settle,
+				NonStreaming:           nonStreaming,
+				DisableBackgroundTasks: true,
+				Hooks:                  settlementToolBlockHook{settling: &settling},
+			}
+			enableNoa(&opts, func() bool { return true }, t.TempDir(), "noa-settle-"+name, nil)
+			if opts.Compactor == nil {
+				t.Fatalf("expected NOA compactor to be installed")
+			}
+
+			s := newSession(opts)
+			defer s.Close()
+			for _, err := range s.Prompt(t.Context(), "start task") {
+				if err != nil {
+					t.Fatalf("Prompt: %v", err)
+				}
+			}
+
+			if !settling.Load() {
+				t.Fatalf("settlement guard failed to arm under NOA ref-tagging")
+			}
+			if got := bashExecs.Load(); got != 1 {
+				t.Fatalf("Bash executed %d times, want 1 (turn 1 allowed, settlement turn refused)", got)
+			}
+			reqMu.Lock()
+			defer reqMu.Unlock()
+			if len(reqs) < 3 {
+				t.Fatalf("requests = %d, want >= 3", len(reqs))
+			}
+			// Confirm NOA actually attached a <noa-ref .../> tag to the settlement message.
+			sawNoaRefOnSettle := false
+			for _, m := range reqs[1].Messages {
+				for _, b := range m.Content {
+					if strings.Contains(b.Text, settle.Prompt) && strings.Contains(b.Text, "<noa-ref") {
+						sawNoaRefOnSettle = true
+					}
+				}
+			}
+			if !sawNoaRefOnSettle {
+				t.Fatalf("expected NOA to append <noa-ref> tag to settlement prompt")
+			}
+			// Confirm the refused Bash call returned the settlement refusal message.
+			sawRefusal := false
+			for _, m := range reqs[2].Messages {
+				for _, b := range m.Content {
+					if b.Type == llm.BlockToolResult && b.ToolUseID == "t2" {
+						for _, c := range b.Content {
+							if strings.Contains(c.Text, settlementToolBlockedMsg) {
+								sawRefusal = true
+							}
+						}
+					}
+				}
+			}
+			if !sawRefusal {
+				t.Fatalf("settlement turn Bash call was not refused with settlementToolBlockedMsg")
+			}
+		})
+	}
+}
+
+func TestEnableNoaPreservesVolatileTailPastDynamicBoundary(t *testing.T) {
+	opts := agentcore.Options{
+		SystemPrompt:    []string{"STATIC_CORE", "STATIC_DEFERRED", "VOLATILE_RSI_NONCE_12345"},
+		DynamicBoundary: 2,
+	}
+	enableNoa(&opts, func() bool { return true }, t.TempDir(), "noa-boundary-test", nil)
+
+	fullSystem := append(append([]string(nil), opts.SystemPrompt...), opts.AppendSystemPrompt...)
+	if opts.DynamicBoundary <= 2 || opts.DynamicBoundary >= len(fullSystem) {
+		t.Fatalf("DynamicBoundary = %d for %d total segments; want NOA static inside boundary and volatile tail outside",
+			opts.DynamicBoundary, len(fullSystem))
+	}
+	cached := strings.Join(fullSystem[:opts.DynamicBoundary], "\n")
+	volatile := strings.Join(fullSystem[opts.DynamicBoundary:], "\n")
+	if !strings.Contains(cached, "STATIC_CORE") || !strings.Contains(cached, "NOA TAGS") {
+		t.Fatalf("cached prefix missing static/NOA content: %q", cached)
+	}
+	if strings.Contains(cached, "VOLATILE_RSI_NONCE_12345") {
+		t.Fatalf("volatile RSI lesson leaked into cached prefix before DynamicBoundary")
+	}
+	if !strings.Contains(volatile, "VOLATILE_RSI_NONCE_12345") {
+		t.Fatalf("volatile RSI lesson missing after DynamicBoundary: %q", volatile)
 	}
 }

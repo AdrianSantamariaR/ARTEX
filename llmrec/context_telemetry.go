@@ -234,7 +234,7 @@ func contextCallKind(worker, sessionID string, tools []llm.ToolSchema) string {
 	switch {
 	case worker == "compactor":
 		return "compactor"
-	case len(tools) == 0 && (worker == "worker" || worker == "planner" || worker == "main" || worker == "chat" || strings.HasPrefix(sessionID, "conv-")):
+	case len(tools) == 0 && (worker == "worker" || worker == "planner" || worker == "main" || worker == "chat" || (worker == "" && strings.HasPrefix(sessionID, "conv-"))):
 		return "summary"
 	default:
 		return "main"

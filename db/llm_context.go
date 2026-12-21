@@ -140,17 +140,17 @@ type LLMContextTaskStat struct {
 // serving the same model name, and main vs summary vs compactor call kinds,
 // are never conflated.
 type LLMContextProfileStat struct {
-	Worker              string  `json:"worker"`
-	Profile             string  `json:"profile"`
-	Model               string  `json:"model"`
-	CallKind            string  `json:"call_kind"`
-	Calls               int64   `json:"calls"`
-	InputTokensTotal    int64   `json:"input_tokens_total"`
-	OutputTokensTotal   int64   `json:"output_tokens_total"`
-	CacheReadTotal      int64   `json:"cache_read_total"`
-	CacheWriteTotal     int64   `json:"cache_write_total"`
-	UncachedInputTotal  int64   `json:"uncached_input_total"`
-	CacheReadRatio      float64 `json:"cache_read_ratio"`
+	Worker             string  `json:"worker"`
+	Profile            string  `json:"profile"`
+	Model              string  `json:"model"`
+	CallKind           string  `json:"call_kind"`
+	Calls              int64   `json:"calls"`
+	InputTokensTotal   int64   `json:"input_tokens_total"`
+	OutputTokensTotal  int64   `json:"output_tokens_total"`
+	CacheReadTotal     int64   `json:"cache_read_total"`
+	CacheWriteTotal    int64   `json:"cache_write_total"`
+	UncachedInputTotal int64   `json:"uncached_input_total"`
+	CacheReadRatio     float64 `json:"cache_read_ratio"`
 	// Turn1Calls / Turn1CacheReadRatio measure main-loop startup calls only
 	// (call_kind = 'main' and message_count BETWEEN 1 AND 2, covering both raw
 	// single-message prompts and Norma's prepended <system-reminder> message).

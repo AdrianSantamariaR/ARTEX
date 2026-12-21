@@ -401,6 +401,45 @@ func TestTaskBriefBoundsTruncatesAndReportsOmissions(t *testing.T) {
 	}
 }
 
+func TestTaskBriefExcludesAbandonedGoalsAndCountsBlankOmissions(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTaskWithOptions("task-brief-goal-state-test", "https://edge.lab.local", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+
+	store := d.Exploration(task.ExplorationID)
+	openID, err := store.AddGoal(map[string]any{"text": "Real active goal"}, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Blank open goal should not appear in ActiveGoals and should be reflected in OmittedGoals.
+	if _, err := store.AddGoal(map[string]any{"text": "   "}, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	// 20 newer abandoned (settled) goals must NOT displace the open goal.
+	for i := 0; i < 20; i++ {
+		gid, err := store.AddGoal(map[string]any{"text": "Waived goal " + itoa(int64(i))}, "operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetNodeState(gid, "abandoned"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ts := NewToolSet(store, "work#3")
+	brief := ts.taskBriefData(t.Context())
+	if len(brief.ActiveGoals) != 1 || brief.ActiveGoals[0]["id"] != openID {
+		t.Fatalf("ActiveGoals = %+v, want only open goal #%d", brief.ActiveGoals, openID)
+	}
+	if brief.OmittedGoals != 1 {
+		t.Fatalf("OmittedGoals = %d, want 1 (for skipped blank open goal)", brief.OmittedGoals)
+	}
+}
+
 type captureLaunchPromptProvider struct {
 	mu       sync.Mutex
 	userText string

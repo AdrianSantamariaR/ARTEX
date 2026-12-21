@@ -20,6 +20,7 @@ import (
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/noaadapter"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
@@ -271,21 +272,19 @@ func wrapSettlementGuardProvider(inner llm.Provider, settling *atomic.Bool, sett
 }
 
 // observe arms settling when the trailing contiguous user-message run carries
-// one of this run's settlement prompts. Tool-less calls (e.g. Norma's
-// autocompact summarizer running before turn 1 on a resumed transcript) are
-// ignored before flipping seenModel so they never open the gate early or false-
-// trigger on a resumed "Continue." prompt. Scanning the whole trailing
-// contiguous RoleUser run ensures a trailing todo/NOA reminder never masks the
-// settlement prompt while turn 1's RoleAssistant message still separates prior
-// transcript history from subsequent turns.
+// one of this run's settlement prompts. Only live (non-summary, tool-carrying)
+// calls after at least one completed live turn in this run can arm settling,
+// so resumed transcripts (including a Turn-1 overflow + reactive-compaction
+// retry) never false-trigger even if a custom wrap-up prompt equals "Continue.".
+// Scanning the whole trailing contiguous RoleUser run ensures a trailing
+// todo/NOA reminder never masks the settlement prompt, and noaadapter.StripRefTag
+// normalizes NOA's trailing <noa-ref .../> tags so settlement enforcement works
+// identically with NOA enabled.
 func (p *settlementGuardProvider) observe(req llm.CompletionRequest) {
 	if p == nil || p.settling == nil || len(p.prompts) == 0 || p.settling.Load() {
 		return
 	}
-	if len(req.Tools) == 0 {
-		return
-	}
-	if !p.seenModel.Swap(true) {
+	if len(req.Tools) == 0 || !p.seenModel.Load() {
 		return
 	}
 	for i := len(req.Messages) - 1; i >= 0; i-- {
@@ -300,7 +299,7 @@ func (p *settlementGuardProvider) observe(req llm.CompletionRequest) {
 			if b.Type != llm.BlockText {
 				continue
 			}
-			text := strings.TrimSpace(b.Text)
+			text := strings.TrimSpace(noaadapter.StripRefTag(b.Text))
 			if text == "" {
 				continue
 			}
@@ -315,17 +314,43 @@ func (p *settlementGuardProvider) observe(req llm.CompletionRequest) {
 }
 
 func (p *settlementGuardProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	if llmrec.CallKindFrom(ctx) != "summary" {
+	live := llmrec.CallKindFrom(ctx) != "summary" && len(req.Tools) > 0
+	if live {
 		p.observe(req)
 	}
-	return p.inner.Stream(ctx, req)
+	innerSeq := p.inner.Stream(ctx, req)
+	if !live || p.seenModel.Load() {
+		return innerSeq
+	}
+	return func(yield func(llm.StreamEvent, error) bool) {
+		hadErr := false
+		sawEvent := false
+		for ev, err := range innerSeq {
+			if err != nil {
+				hadErr = true
+			} else {
+				sawEvent = true
+			}
+			if !yield(ev, err) {
+				return
+			}
+		}
+		if !hadErr && sawEvent && ctx.Err() == nil {
+			p.seenModel.Store(true)
+		}
+	}
 }
 
 func (p *settlementGuardProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	if llmrec.CallKindFrom(ctx) != "summary" {
+	live := llmrec.CallKindFrom(ctx) != "summary" && len(req.Tools) > 0
+	if live {
 		p.observe(req)
 	}
-	return p.inner.Complete(ctx, req)
+	msg, sr, usage, err := p.inner.Complete(ctx, req)
+	if live && err == nil && ctx.Err() == nil {
+		p.seenModel.Store(true)
+	}
+	return msg, sr, usage, err
 }
 
 // settlementToolBlockHook denies command-execution tools while settling. Other

@@ -61,6 +61,23 @@ func installCacheAwareCompactor(opts *agentcore.Options) {
 	rawProv := opts.Provider
 	snapProv := &prefixSnapshotProvider{inner: rawProv}
 	opts.Provider = snapProv
+	// Callers such as attachSideCapture pre-bind opts.Deps.CallModel/CallModelSync
+	// before newSession runs; Norma preserves existing Deps callbacks instead of
+	// routing them through opts.Provider. Wrap any pre-bound callbacks so live
+	// calls still capture the exact cached prefix while summary calls continue
+	// hitting rawProv directly (never overwriting side-question checkpoints).
+	if prev := opts.Deps.CallModel; prev != nil {
+		opts.Deps.CallModel = func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			snapProv.capture(ctx, req)
+			return prev(ctx, req)
+		}
+	}
+	if prev := opts.Deps.CallModelSync; prev != nil {
+		opts.Deps.CallModelSync = func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			snapProv.capture(ctx, req)
+			return prev(ctx, req)
+		}
+	}
 	summarizer := newCacheSafeSummarizer(rawProv, snapProv, cfg, opts.NonStreaming)
 	inner := compaction.New(cfg, summarizer)
 	opts.Compactor = newCacheAwareCompactor(cfg, inner)
@@ -304,12 +321,84 @@ func formatCacheAwareSummary(raw string) (string, bool) {
 	return s, true
 }
 
-func isTruncatedSummaryStopReason(sr string) bool {
+func isRejectedSummaryStopReason(sr string) bool {
 	switch strings.ToLower(strings.TrimSpace(sr)) {
-	case "max_tokens", "length", "model_context_window_exceeded":
+	case "max_tokens", "length", "model_context_window_exceeded", "refusal", "content_filter":
 		return true
 	default:
 		return false
+	}
+}
+
+func isSummaryStreamTerminal(ev llm.StreamEvent) bool {
+	return ev.Type == llm.SEMessageStop || (ev.Type == llm.SEMessageDelta && strings.TrimSpace(ev.StopReason) != "")
+}
+
+// validatingSummaryProvider wraps the provider passed into Norma's fallback
+// compaction.ProviderSummarizer so empty <summary></summary> tags, unclosed
+// tags, tool calls, truncated/refused stop reasons, and abruptly terminated
+// streams are rejected BEFORE Norma formats or accepts them, while provider
+// errors (such as prompt-too-long overflow) still propagate untouched to
+// preserve Norma's PTL retry loop.
+type validatingSummaryProvider struct {
+	inner llm.Provider
+}
+
+func (p *validatingSummaryProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	msg, sr, usage, err := p.inner.Complete(ctx, req)
+	if err != nil {
+		return llm.Message{}, sr, usage, err
+	}
+	if messageHasToolUse(msg) {
+		return llm.Message{}, sr, usage, errors.New("compaction fallback attempted tool use")
+	}
+	if isRejectedSummaryStopReason(sr) {
+		return llm.Message{}, sr, usage, errors.New("compaction fallback stopped with rejected reason: " + sr)
+	}
+	if _, valid := formatCacheAwareSummary(msg.Text()); !valid {
+		return llm.Message{}, sr, usage, errors.New("compaction fallback returned empty or malformed summary")
+	}
+	return msg, sr, usage, nil
+}
+
+func (p *validatingSummaryProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		acc := llm.NewAccumulator()
+		var buffered []llm.StreamEvent
+		completed := false
+		for ev, err := range p.inner.Stream(ctx, req) {
+			if err != nil {
+				yield(ev, err)
+				return
+			}
+			if isSummaryStreamTerminal(ev) {
+				completed = true
+			}
+			acc.Add(ev)
+			buffered = append(buffered, ev)
+		}
+		if !completed {
+			yield(llm.StreamEvent{}, errors.New("compaction fallback stream ended without terminal event"))
+			return
+		}
+		msg := acc.Message()
+		if messageHasToolUse(msg) {
+			yield(llm.StreamEvent{}, errors.New("compaction fallback attempted tool use"))
+			return
+		}
+		if isRejectedSummaryStopReason(acc.StopReason) {
+			yield(llm.StreamEvent{}, errors.New("compaction fallback stopped with rejected reason: "+acc.StopReason))
+			return
+		}
+		if _, valid := formatCacheAwareSummary(msg.Text()); !valid {
+			yield(llm.StreamEvent{}, errors.New("compaction fallback returned empty or malformed summary"))
+			return
+		}
+		for _, ev := range buffered {
+			if !yield(ev, nil) {
+				return
+			}
+		}
 	}
 }
 
@@ -336,12 +425,13 @@ func summaryMaxOutputTokens(cfg compaction.Config) int {
 
 // newCacheSafeSummarizer builds a compaction.Summarizer that forks the summary
 // request onto the live session's cached prefix. Any failure (provider error,
-// overflow, output-limit truncation, empty/malformed summary, or tool_use
-// output) falls back to Norma's ProviderSummarizer (which disables thinking and
-// handles PTL truncation). If even the fallback returns an empty summary, an
-// error is returned so Norma never replaces history with a blank boundary.
+// overflow, output-limit truncation, refusal, incomplete stream, empty/malformed
+// summary, or tool_use output) falls back to Norma's ProviderSummarizer wrapped
+// in validatingSummaryProvider (which disables thinking, preserves PTL retries,
+// and rejects unusable fallback responses so working history is never replaced
+// by an empty or truncated boundary).
 func newCacheSafeSummarizer(rawProv llm.Provider, snapProv *prefixSnapshotProvider, cfg compaction.Config, nonStreaming bool) compaction.Summarizer {
-	fallback := compaction.ProviderSummarizer(rawProv, cfg.MaxOutputTokens, nonStreaming)
+	fallback := compaction.ProviderSummarizer(&validatingSummaryProvider{inner: rawProv}, cfg.MaxOutputTokens, nonStreaming)
 	maxOut := summaryMaxOutputTokens(cfg)
 	runFallback := func(ctx context.Context, msgs []llm.Message) (string, error) {
 		sum, err := fallback(llmrec.WithCallKind(ctx, "summary"), msgs)
@@ -359,7 +449,7 @@ func newCacheSafeSummarizer(rawProv llm.Provider, snapProv *prefixSnapshotProvid
 			return runFallback(ctx, msgs)
 		}
 		text, stopReason, toolUse, err := runCacheSafeSummary(ctx, rawProv, snap, msgs, maxOut, nonStreaming)
-		if err != nil || toolUse || isTruncatedSummaryStopReason(stopReason) {
+		if err != nil || toolUse || isRejectedSummaryStopReason(stopReason) {
 			return runFallback(ctx, msgs)
 		}
 		formatted, valid := formatCacheAwareSummary(text)
@@ -404,11 +494,18 @@ func runCacheSafeSummary(ctx context.Context, p llm.Provider, snap prefixSnapsho
 		return msg.Text(), sr, false, nil
 	}
 	acc := llm.NewAccumulator()
+	completed := false
 	for ev, err := range p.Stream(callCtx, req) {
 		if err != nil {
 			return "", acc.StopReason, false, err
 		}
+		if isSummaryStreamTerminal(ev) {
+			completed = true
+		}
 		acc.Add(ev)
+	}
+	if !completed {
+		return "", acc.StopReason, false, errors.New("compaction summary stream ended without terminal event")
 	}
 	msg := acc.Message()
 	if messageHasToolUse(msg) {

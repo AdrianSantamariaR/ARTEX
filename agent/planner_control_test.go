@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/norma/llm"
 )
 
 func TestPlannerCompactViewEnvToggle(t *testing.T) {
@@ -750,5 +752,36 @@ func TestCompactPlannerOverviewDataUsesFastPathWhenEnabled(t *testing.T) {
 		if _, ok := fullGot[key]; !ok {
 			t.Fatalf("full planner overview missing historical key %q", key)
 		}
+	}
+}
+
+func TestPlanningProviderSummaryRefusalDoesNotSetRefused(t *testing.T) {
+	refusalProv := &stopReasonProvider{
+		fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("no")}}, "refusal", nil
+		},
+	}
+	pp := &planningProvider{Provider: refusalProv}
+
+	// Summary refusals (Complete and Stream) must not poison planner refusal state.
+	sumCtx := llmrec.WithCallKind(t.Context(), "summary")
+	if _, _, _, err := pp.Complete(sumCtx, llm.CompletionRequest{}); err != nil {
+		t.Fatalf("summary Complete: %v", err)
+	}
+	for _, err := range pp.Stream(sumCtx, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("summary Stream: %v", err)
+		}
+	}
+	if pp.refused.Load() {
+		t.Fatalf("summary call refusal poisoned planningProvider.refused")
+	}
+
+	// Main call refusal must still set refused.
+	if _, _, _, err := pp.Complete(t.Context(), llm.CompletionRequest{}); err != nil {
+		t.Fatalf("main Complete: %v", err)
+	}
+	if !pp.refused.Load() {
+		t.Fatalf("main call refusal did not set planningProvider.refused")
 	}
 }

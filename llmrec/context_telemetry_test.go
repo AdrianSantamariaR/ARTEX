@@ -598,6 +598,14 @@ func TestCallKindExplicitOverride(t *testing.T) {
 	if got := callKindFor(base, "worker", "exp1-worker-i1", nil); got != "summary" {
 		t.Fatalf("callKindFor tool-less fallback = %q, want summary", got)
 	}
+	// A tool-less judge call inheriting a chat conv-* session ID must stay "main",
+	// not be misclassified as a chat summary.
+	if got := callKindFor(base, "judge", "conv-42", nil); got != "main" {
+		t.Fatalf("callKindFor judge on conv-42 = %q, want main", got)
+	}
+	if got := callKindFor(base, "", "conv-42", nil); got != "summary" {
+		t.Fatalf("callKindFor empty worker on conv-42 = %q, want summary", got)
+	}
 }
 
 func TestMeasureContextPrefixHashNilVsEmptyTools(t *testing.T) {

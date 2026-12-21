@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -59,7 +60,9 @@ func (p *planningProvider) Complete(ctx context.Context, req llm.CompletionReque
 		return llm.Message{}, "", llm.Usage{}, ErrTaskBudgetExhausted
 	}
 	m, s, u, e := p.Provider.Complete(ctx, req)
-	p.observe(s)
+	if llmrec.CallKindFrom(ctx) != "summary" {
+		p.observe(s)
+	}
 	return m, s, u, e
 }
 func (p *planningProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
@@ -68,8 +71,11 @@ func (p *planningProvider) Stream(ctx context.Context, req llm.CompletionRequest
 			yield(llm.StreamEvent{}, ErrTaskBudgetExhausted)
 			return
 		}
+		trackRefusal := llmrec.CallKindFrom(ctx) != "summary"
 		for ev, err := range p.Provider.Stream(ctx, req) {
-			p.observe(ev.StopReason)
+			if trackRefusal {
+				p.observe(ev.StopReason)
+			}
 			if !yield(ev, err) {
 				return
 			}

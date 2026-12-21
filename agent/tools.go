@@ -586,9 +586,9 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 }
 
 // graphOverviewDataCompact is the planner fast path: it computes only the
-// control-state keys retained by compactPlannerControlOverview and skips the
-// discarded cold-graph, digest, related-task, continuation and history-list
-// queries entirely.
+// control-state keys retained by compactPlannerControlOverview, skipping
+// cold-digest, related-task, and history-list queries while preserving
+// cold-member stagnation visibility and planning_continuations_error parity.
 func (t *ToolSet) graphOverviewDataCompact(ctx context.Context) map[string]any {
 	return t.graphOverviewDataWithOptions(ctx, true, true)
 }
