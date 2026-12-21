@@ -3,11 +3,14 @@ package notify
 import (
 	"context"
 	"encoding/json"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -128,6 +131,30 @@ func TestTelegramPackingCountsEscapedText(t *testing.T) {
 	}
 	if !strings.Contains(text, "View all on the platform</a>") {
 		t.Fatalf("the footer was cut off:\n...%s", text[max(0, len(text)-300):])
+	}
+}
+
+// TestTelegramDigestStaysWithinUTF16Limit covers digests whose severity emoji
+// push the rendered body over Telegram's limit even though they fit by rune
+// count. Telegram counts the 4096 limit in UTF-16 code units, so each emoji
+// outside the BMP takes two units and the API rejects the whole message with
+// 400 "message is too long", which Send reports as a permanent failure.
+func TestTelegramDigestStaysWithinUTF16Limit(t *testing.T) {
+	names := []string{"Reflected XSS", "IDOR", "SSRF", "SQL injection", "Open redirect"}
+	sev := []string{"critical", "high", "medium", "low"}
+	items := make([]Item, 200)
+	for i := range items {
+		items[i] = Item{FindingID: int64(i + 1), Name: names[i%len(names)], Severity: sev[i%len(sev)]}
+	}
+	text, kept := telegramHTML(Message{Items: items, Batch: true, WindowMinutes: 15})
+	visible := html.UnescapeString(regexp.MustCompile(`<[^>]*>`).ReplaceAllString(text, ""))
+	units := len(utf16.Encode([]rune(visible)))
+	if units > telegramTextLimit {
+		t.Fatalf("digest with %d kept items is %d UTF-16 units (%d runes) after entity parsing, over the %d limit",
+			kept, units, len([]rune(visible)), telegramTextLimit)
+	}
+	if kept <= 0 || kept >= len(items) {
+		t.Fatalf("only part of the digest should fit, got %d of %d", kept, len(items))
 	}
 }
 
