@@ -135,10 +135,35 @@ type LLMContextTaskStat struct {
 	Shares           LLMContextSectionShares `json:"shares"`
 }
 
+// LLMContextProfileStat aggregates llm_context rows for one
+// (worker, profile, model, call_kind) tuple so different providers/profiles
+// serving the same model name, and main vs summary vs compactor call kinds,
+// are never conflated.
+type LLMContextProfileStat struct {
+	Worker              string  `json:"worker"`
+	Profile             string  `json:"profile"`
+	Model               string  `json:"model"`
+	CallKind            string  `json:"call_kind"`
+	Calls               int64   `json:"calls"`
+	InputTokensTotal    int64   `json:"input_tokens_total"`
+	OutputTokensTotal   int64   `json:"output_tokens_total"`
+	CacheReadTotal      int64   `json:"cache_read_total"`
+	CacheWriteTotal     int64   `json:"cache_write_total"`
+	UncachedInputTotal  int64   `json:"uncached_input_total"`
+	CacheReadRatio      float64 `json:"cache_read_ratio"`
+	Turn1Calls          int64   `json:"turn1_calls"`
+	Turn1CacheReadRatio float64 `json:"turn1_cache_read_ratio"`
+	AvgToolCount        float64 `json:"avg_tool_count"`
+	AvgMessageCount     float64 `json:"avg_message_count"`
+	AvgLastMessageBytes float64 `json:"avg_last_message_bytes"`
+	UniquePrefixes      int64   `json:"unique_prefixes"`
+}
+
 // LLMContextSummary is the aggregation output for Phase A context measurement.
 type LLMContextSummary struct {
-	ByWorkerModel []LLMContextGroupStat `json:"by_worker_model"`
-	TopTasks      []LLMContextTaskStat  `json:"top_tasks"`
+	ByWorkerModel        []LLMContextGroupStat   `json:"by_worker_model"`
+	ByWorkerProfileModel []LLMContextProfileStat `json:"by_worker_profile_model"`
+	TopTasks             []LLMContextTaskStat    `json:"top_tasks"`
 }
 
 // LLMContextQuery scopes LLMContextSummary.
@@ -233,8 +258,9 @@ func (d *DB) LLMContextSummary(q LLMContextQuery) (*LLMContextSummary, error) {
 	}
 
 	out := &LLMContextSummary{
-		ByWorkerModel: []LLMContextGroupStat{},
-		TopTasks:      []LLMContextTaskStat{},
+		ByWorkerModel:        []LLMContextGroupStat{},
+		ByWorkerProfileModel: []LLMContextProfileStat{},
+		TopTasks:             []LLMContextTaskStat{},
 	}
 
 	groupSQL := `
@@ -279,6 +305,54 @@ ORDER BY SUM(input_tokens) DESC, w ASC, m ASC`
 		out.ByWorkerModel = append(out.ByWorkerModel, g)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	profileSQL := `
+SELECT COALESCE(NULLIF(worker,''),'(unknown)')   AS w,
+       COALESCE(NULLIF(profile,''),'(unknown)')  AS p,
+       COALESCE(NULLIF(model,''),'(unknown)')    AS m,
+       COALESCE(NULLIF(call_kind,''),'main')     AS ck,
+       COUNT(*),
+       COALESCE(SUM(input_tokens), 0),
+       COALESCE(SUM(output_tokens), 0),
+       COALESCE(SUM(cache_read), 0),
+       COALESCE(SUM(cache_write), 0),
+       COALESCE(SUM(GREATEST(input_tokens - cache_read, 0)), 0),
+       COALESCE(SUM(cache_read)::double precision / NULLIF(SUM(input_tokens)::double precision, 0), 0),
+       COUNT(*) FILTER (WHERE message_count <= 2),
+       COALESCE(SUM(cache_read) FILTER (WHERE message_count <= 2)::double precision
+                / NULLIF(SUM(input_tokens) FILTER (WHERE message_count <= 2)::double precision, 0), 0),
+       COALESCE(AVG(tool_count)::double precision, 0),
+       COALESCE(AVG(message_count)::double precision, 0),
+       COALESCE(AVG(last_message_bytes)::double precision, 0),
+       COUNT(DISTINCT NULLIF(prefix_hash, ''))
+FROM llm_context` + where + `
+GROUP BY w, p, m, ck
+ORDER BY SUM(input_tokens) DESC, w ASC, p ASC, m ASC, ck ASC`
+
+	prows, err := d.Query(profileSQL, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer prows.Close()
+	for prows.Next() {
+		var ps LLMContextProfileStat
+		if err := prows.Scan(
+			&ps.Worker, &ps.Profile, &ps.Model, &ps.CallKind,
+			&ps.Calls,
+			&ps.InputTokensTotal, &ps.OutputTokensTotal,
+			&ps.CacheReadTotal, &ps.CacheWriteTotal, &ps.UncachedInputTotal,
+			&ps.CacheReadRatio,
+			&ps.Turn1Calls, &ps.Turn1CacheReadRatio,
+			&ps.AvgToolCount, &ps.AvgMessageCount, &ps.AvgLastMessageBytes,
+			&ps.UniquePrefixes,
+		); err != nil {
+			return nil, err
+		}
+		out.ByWorkerProfileModel = append(out.ByWorkerProfileModel, ps)
+	}
+	if err := prows.Err(); err != nil {
 		return nil, err
 	}
 

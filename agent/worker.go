@@ -971,6 +971,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, nodeSummary(intent)), "worker", base)
 	defer cleanup()
+	def = deferRareWorkerTools(tools, def)
 
 	// The intent is the worker's [sole duty, an invariant across the whole run].
 	// With the cache prefix on (default) the SystemPrompt is 100% task-static and
