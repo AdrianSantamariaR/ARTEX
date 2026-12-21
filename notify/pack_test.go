@@ -158,6 +158,52 @@ func TestTelegramDigestStaysWithinUTF16Limit(t *testing.T) {
 	}
 }
 
+// TestTelegramASCIIOnlyDigestUnchanged pins the packing of a digest whose
+// rendered lines are all ASCII: UTF-16 and rune counts are identical there, so
+// the same number of items must fit as before the UTF-16 fix.
+func TestTelegramASCIIOnlyDigestUnchanged(t *testing.T) {
+	m := batchMsg(200)
+	for i := range m.Items {
+		m.Items[i].Severity = ""
+	}
+	text, kept := telegramHTML(m)
+	if kept != 119 {
+		t.Fatalf("ASCII-only digest should keep 119 items, got %d", kept)
+	}
+	if utf16Size(text) != runeSize(text) || utf16Size(text) > telegramTextLimit {
+		t.Fatalf("ASCII-only digest has %d runes and %d UTF-16 units, limit %d", runeSize(text), utf16Size(text), telegramTextLimit)
+	}
+}
+
+// TestTelegramTruncationDoesNotSplitEmoji keeps a long non-BMP summary cut at
+// the UTF-16 boundary from slicing a surrogate pair in half: the result must
+// stay valid UTF-8 and stay within Telegram's limits.
+func TestTelegramTruncationDoesNotSplitEmoji(t *testing.T) {
+	m := singleMsg()
+	m.Limits = &Limits{}
+	m.Items[0].Severity = ""
+	m.Items[0].Name = "Emoji finding"
+	m.Items[0].Summary = strings.Repeat("😀", telegramTextLimit)
+	text, kept := telegramHTML(m)
+	if kept != 1 {
+		t.Fatalf("single message should keep 1 item, got %d", kept)
+	}
+	if !utf8.ValidString(text) {
+		t.Fatal("truncation split a UTF-8 encoded emoji")
+	}
+	if n := utf16Size(text); n > telegramTextLimit {
+		t.Fatalf("message is %d UTF-16 units, over the %d limit", n, telegramTextLimit)
+	}
+	link := "\n\n" + `<a href="https://artex.local/function/findings/detail?id=42">View details</a>`
+	body, ok := strings.CutSuffix(text, link)
+	if !ok || !strings.HasSuffix(body, "…") {
+		t.Fatalf("expected a marked cut before the link, got tail %q", text[max(0, len(text)-120):])
+	}
+	if !strings.Contains(body, "😀") {
+		t.Fatal("expected some emoji content before the cut")
+	}
+}
+
 func TestTelegramTruncationKeepsLinks(t *testing.T) {
 	// With summary truncation disabled, the final message limit is the only
 	// guard. A digest also keeps its first item even when it alone is too big.
