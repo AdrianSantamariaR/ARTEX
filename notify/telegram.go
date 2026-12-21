@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// telegramTextLimit is the text field limit (in characters) of Telegram
+// telegramTextLimit is the text field limit (in UTF-16 code units) of Telegram
 // sendMessage.
 const telegramTextLimit = 4096
 
@@ -122,7 +122,7 @@ func telegramHTML(m Message) (string, int) {
 		footer := telegramFooter(m.HomeURL, "View all on the platform")
 		// Each line is measured as it is written below: escaped, with its
 		// newline. Measuring the raw line let an escaped digest outgrow the
-		// budget, and TruncateHTML then cut items that were counted as sent.
+		// budget, and the final truncation then cut items that were counted as sent.
 		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedRunes, footer, utf16Size, func(it Item, idx int) string {
 			return "\n" + telegramEscape(telegramBatchLine(it, idx+1, lim))
 		})
@@ -156,7 +156,7 @@ func telegramHTML(m Message) (string, int) {
 	return telegramFit(b.String(), footer), 1
 }
 
-// The escaped body uses only non-nested bold tags. TruncateHTML avoids
+// The escaped body uses only non-nested bold tags. truncateHTMLUTF16 avoids
 // partial tags and entities, but a cut can still leave a complete <b> open.
 func telegramFit(body, footer string) string {
 	budget := telegramTextLimit - utf16Size(footer)

@@ -139,7 +139,7 @@ func truncateHTML(s string, max int, size func(string) int, prefix func(string, 
 //
 // Parameters: maxSize<=0 means unlimited; reserve is the amount reserved for the
 // message header/footer; size does the measuring (each platform has its own
-// convention: WeCom/DingTalk by bytes, Telegram by characters — the wrong
+// convention: WeCom/DingTalk by bytes, Telegram by UTF-16 code units — the wrong
 // convention does not error out, it just crams CJK messages far below the limit);
 // render renders item idx into its actual text — lengths vary by content and
 // cannot be estimated.
