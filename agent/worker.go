@@ -16,6 +16,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -314,12 +315,16 @@ func (p *settlementGuardProvider) observe(req llm.CompletionRequest) {
 }
 
 func (p *settlementGuardProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	p.observe(req)
+	if llmrec.CallKindFrom(ctx) != "summary" {
+		p.observe(req)
+	}
 	return p.inner.Stream(ctx, req)
 }
 
 func (p *settlementGuardProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	p.observe(req)
+	if llmrec.CallKindFrom(ctx) != "summary" {
+		p.observe(req)
+	}
 	return p.inner.Complete(ctx, req)
 }
 

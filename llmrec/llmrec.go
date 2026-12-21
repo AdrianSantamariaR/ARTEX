@@ -24,6 +24,7 @@ var errStreamAbandoned = errors.New("llmrec: consumer stopped reading before mes
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
+type callKindContextKey struct{}
 
 // WithTaskID attaches the owning task registry id to an LLM call. Session ids
 // are based on exploration ids, which are not interchangeable with task ids.
@@ -64,6 +65,36 @@ func workerFrom(ctx context.Context) string {
 	}
 	worker, _ := ctx.Value(workerContextKey{}).(string)
 	return strings.TrimSpace(worker)
+}
+
+// WithCallKind overrides the call-kind telemetry label for an LLM call. It lets
+// a host mark a deliberately forked summary request (which may carry the live
+// session's Tools prefix) as "summary" instead of letting the tool-count
+// heuristic classify it as "main".
+func WithCallKind(ctx context.Context, kind string) context.Context {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callKindContextKey{}, kind)
+}
+
+// CallKindFrom returns the explicit call-kind override, or "" when none is set.
+func CallKindFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	kind, _ := ctx.Value(callKindContextKey{}).(string)
+	return strings.TrimSpace(kind)
+}
+
+// callKindFor resolves the call-kind telemetry label for one provider call: an
+// explicit WithCallKind override wins over the session/tool heuristic.
+func callKindFor(ctx context.Context, worker, sessionID string, tools []llm.ToolSchema) string {
+	if kind := CallKindFrom(ctx); kind != "" {
+		return kind
+	}
+	return contextCallKind(worker, sessionID, tools)
 }
 
 type usageSinkContextKey struct{}
@@ -181,7 +212,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		taskID = parsedID
 	}
 	intentID := intentIDFromSessionID(session)
-	callKind := contextCallKind(worker, session, req.Tools)
+	callKind := callKindFor(ctx, worker, session, req.Tools)
 
 	var ctxMetrics ContextMetrics
 	if collectContext {
@@ -311,7 +342,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		taskID = parsedID
 	}
 	intentID := intentIDFromSessionID(session)
-	callKind := contextCallKind(worker, session, req.Tools)
+	callKind := callKindFor(ctx, worker, session, req.Tools)
 
 	var ctxMetrics ContextMetrics
 	if collectContext {

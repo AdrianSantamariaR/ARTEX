@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -160,6 +161,243 @@ func TestTaskBriefAndCompetingMutatingIntentRejection(t *testing.T) {
 		if !strings.Contains(userMsg, want) {
 			t.Fatalf("worker launch prompt missing %q: %s", want, userMsg)
 		}
+	}
+}
+
+func TestTaskBriefBoundsTruncatesAndReportsOmissions(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTaskWithOptions("task-brief-bounds-test", "Exploit https://edge.lab.local/api", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+
+	store := d.Exploration(task.ExplorationID)
+	long := func(prefix string) string { return prefix + strings.Repeat("界", 220) }
+
+	const (
+		goalCount      = 35
+		intentCount    = 55
+		hypCount       = 40
+		capPerGroup    = 40
+		expectGoals    = taskBriefMaxGoals
+		expectIntents  = taskBriefMaxIntents
+		expectHyps     = taskBriefMaxOpenHypotheses
+		expectCaps     = taskBriefMaxCapabilities
+		omittedGoals   = goalCount - expectGoals
+		omittedIntents = intentCount - expectIntents
+	)
+
+	for i := 0; i < goalCount; i++ {
+		if _, err := store.AddGoal(map[string]any{"text": long("Goal " + itoa(int64(i)) + " ")}, "operator"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < intentCount; i++ {
+		if _, err := store.AddIntent(map[string]any{"summary": long("Intent " + itoa(int64(i)) + " ")}, 5, nil, "planner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < hypCount; i++ {
+		if _, err := store.AddNode(db.KindFact, map[string]any{
+			"subtype":    db.FactSubtypeHypothesis,
+			"status":     "open",
+			"hypothesis": long("Hypothesis " + itoa(int64(i)) + " "),
+			"direction":  long("Direction " + itoa(int64(i)) + " "),
+		}, 0, "confirmed", "planner", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < capPerGroup; i++ {
+		for _, status := range []string{"held", "required"} {
+			if _, err := store.AddNode(db.KindFact, map[string]any{
+				"subtype":      db.FactSubtypeCapability,
+				"status":       status,
+				"holder":       long("Holder " + itoa(int64(i)) + " "),
+				"verb":         long("Verb " + itoa(int64(i)) + " "),
+				"object":       long("Object " + itoa(int64(i)) + " "),
+				"precondition": long("Precondition " + itoa(int64(i)) + " "),
+				"evidence":     long("Evidence " + itoa(int64(i)) + " "),
+				"confidence":   "observed",
+				"verified":     status == "held",
+			}, 0, "confirmed", "planner", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	ts := NewToolSet(store, "work#2")
+	brief := ts.taskBriefData(t.Context())
+
+	if len(brief.ActiveGoals) != expectGoals || brief.OmittedGoals != omittedGoals {
+		t.Fatalf("active goals = %d omitted=%d, want %d/%d", len(brief.ActiveGoals), brief.OmittedGoals, expectGoals, omittedGoals)
+	}
+	if len(brief.OpenAndRunningIntents) != expectIntents || brief.OmittedIntents != omittedIntents {
+		t.Fatalf("intents = %d omitted=%d, want %d/%d", len(brief.OpenAndRunningIntents), brief.OmittedIntents, expectIntents, omittedIntents)
+	}
+	if len(brief.OpenHypotheses) != expectHyps || brief.LedgerTotals["open_hypotheses"] != hypCount {
+		t.Fatalf("open hypotheses = %d total=%d, want %d/%d", len(brief.OpenHypotheses), brief.LedgerTotals["open_hypotheses"], expectHyps, hypCount)
+	}
+	if len(brief.CapabilitiesHeld) != expectCaps || brief.LedgerTotals["capabilities_held"] != capPerGroup {
+		t.Fatalf("held capabilities = %d total=%d, want %d/%d", len(brief.CapabilitiesHeld), brief.LedgerTotals["capabilities_held"], expectCaps, capPerGroup)
+	}
+	if len(brief.CapabilitiesRequired) != expectCaps || brief.LedgerTotals["capabilities_required"] != capPerGroup {
+		t.Fatalf("required capabilities = %d total=%d, want %d/%d", len(brief.CapabilitiesRequired), brief.LedgerTotals["capabilities_required"], expectCaps, capPerGroup)
+	}
+
+	checkField := func(label string, v any) {
+		t.Helper()
+		s, ok := v.(string)
+		if !ok {
+			t.Fatalf("%s = %#v, want string", label, v)
+		}
+		if !utf8.ValidString(s) {
+			t.Fatalf("%s is not valid UTF-8: %q", label, s)
+		}
+		if r := []rune(s); len(r) != taskBriefMaxFieldRunes {
+			t.Fatalf("%s has %d runes, want %d: %q", label, len(r), taskBriefMaxFieldRunes, s)
+		}
+		if !strings.HasSuffix(s, "…") {
+			t.Fatalf("%s missing truncation ellipsis: %q", label, s)
+		}
+		if strings.Contains(s, "get_worker_output") {
+			t.Fatalf("%s contains misleading get_worker_output hint: %q", label, s)
+		}
+	}
+
+	for i, g := range brief.ActiveGoals {
+		checkField("active_goals["+itoa(int64(i))+"]", g["summary"])
+	}
+	for i, in := range brief.OpenAndRunningIntents {
+		checkField("intents["+itoa(int64(i))+"]", in["summary"])
+	}
+	for i, h := range brief.OpenHypotheses {
+		checkField("open_hypotheses["+itoa(int64(i))+"].hypothesis", h["hypothesis"])
+		checkField("open_hypotheses["+itoa(int64(i))+"].direction", h["direction"])
+	}
+	for i, c := range brief.CapabilitiesHeld {
+		checkField("capabilities_held["+itoa(int64(i))+"].holder", c["holder"])
+		checkField("capabilities_held["+itoa(int64(i))+"].verb", c["verb"])
+		checkField("capabilities_held["+itoa(int64(i))+"].object", c["object"])
+		checkField("capabilities_held["+itoa(int64(i))+"].precondition", c["precondition"])
+	}
+	for i, c := range brief.CapabilitiesRequired {
+		checkField("capabilities_required["+itoa(int64(i))+"].holder", c["holder"])
+		checkField("capabilities_required["+itoa(int64(i))+"].verb", c["verb"])
+		checkField("capabilities_required["+itoa(int64(i))+"].object", c["object"])
+		checkField("capabilities_required["+itoa(int64(i))+"].precondition", c["precondition"])
+	}
+
+	// Bounding must never mutate the caller's slice/maps, including evidence.
+	srcLong := long("Evidence ")
+	src := []map[string]any{{"id": int64(7), "evidence": srcLong, "verified": true}}
+	kept, omitted := taskBriefBoundEntries(src, taskBriefMaxCapabilities, "holder", "verb", "object", "precondition", "evidence")
+	if omitted != 0 || len(kept) != 1 {
+		t.Fatalf("bound entries len=%d omitted=%d, want 1/0", len(kept), omitted)
+	}
+	if src[0]["evidence"] != srcLong {
+		t.Fatalf("source map was mutated: %q", src[0]["evidence"])
+	}
+	checkField("evidence", kept[0]["evidence"])
+	if kept[0]["verified"] != true || kept[0]["id"] != int64(7) {
+		t.Fatalf("non-string fields lost in copy: %#v", kept[0])
+	}
+
+	// Short strings and the exact boundary stay untouched.
+	exact := strings.Repeat("é", taskBriefMaxFieldRunes)
+	if got := taskBriefTruncateRunes(exact, taskBriefMaxFieldRunes); got != exact {
+		t.Fatalf("exact boundary should be unchanged, got %q", got)
+	}
+	if got := taskBriefTruncateRunes(exact+"z", taskBriefMaxFieldRunes); !utf8.ValidString(got) || len([]rune(got)) != taskBriefMaxFieldRunes || !strings.HasSuffix(got, "…") {
+		t.Fatalf("utf8 truncation wrong: %q", got)
+	}
+
+	// Envelope framing: goals/leases/omitted_goals outside; derived lists and
+	// their omission counts inside env.wrap("task_brief", ...).
+	env := newDataEnvelope()
+	rendered := renderWorkerTaskBrief(brief, env)
+	if strings.Contains(rendered, "get_worker_output") {
+		t.Fatalf("rendered task_brief contains misleading get_worker_output hint: %s", rendered)
+	}
+	marker := "\n" + dataOpenPrefix + env.nonce + " field=task_brief]]\n"
+	headerPart, wrappedPart, ok := strings.Cut(rendered, marker)
+	if !ok {
+		t.Fatalf("rendered task_brief missing task_brief data envelope marker: %s", rendered)
+	}
+	_, headerJSON, ok := strings.Cut(headerPart, "]:\n")
+	if !ok {
+		t.Fatalf("rendered task_brief missing header JSON delimiter: %s", headerPart)
+	}
+	bodyJSON, _, ok := strings.Cut(wrappedPart, "\n"+dataClosePrefix+env.nonce+"]]")
+	if !ok {
+		t.Fatalf("rendered task_brief missing closing envelope marker: %s", wrappedPart)
+	}
+
+	var header, derived map[string]any
+	if err := json.Unmarshal([]byte(headerJSON), &header); err != nil {
+		t.Fatalf("decode header JSON: %v (%s)", err, headerJSON)
+	}
+	if err := json.Unmarshal([]byte(bodyJSON), &derived); err != nil {
+		t.Fatalf("decode derived JSON: %v (%s)", err, bodyJSON)
+	}
+	for _, want := range []string{"active_goals", "lease_status", "omitted_goals"} {
+		if _, ok := header[want]; !ok {
+			t.Fatalf("header missing %q: %v", want, header)
+		}
+	}
+	for _, forbidden := range []string{"open_and_running_intents", "open_hypotheses", "capabilities_held", "capabilities_required", "last_facts", "last_findings", "omitted_intents", "ledger_totals"} {
+		if _, ok := header[forbidden]; ok {
+			t.Fatalf("header unexpectedly contains derived field %q", forbidden)
+		}
+	}
+	if got := len(header["active_goals"].([]any)); got != expectGoals {
+		t.Fatalf("header active_goals len = %d, want %d", got, expectGoals)
+	}
+	if got := int(header["omitted_goals"].(float64)); got != omittedGoals {
+		t.Fatalf("header omitted_goals = %d, want %d", got, omittedGoals)
+	}
+	for _, want := range []string{"open_and_running_intents", "open_hypotheses", "capabilities_held", "capabilities_required", "last_facts", "last_findings", "omitted_intents", "ledger_totals"} {
+		if _, ok := derived[want]; !ok {
+			t.Fatalf("derived missing %q: %v", want, derived)
+		}
+	}
+	if _, ok := derived["active_goals"]; ok {
+		t.Fatalf("derived unexpectedly contains operator field active_goals")
+	}
+	if _, ok := derived["omitted_goals"]; ok {
+		t.Fatalf("derived unexpectedly contains operator field omitted_goals")
+	}
+	if got := int(derived["omitted_intents"].(float64)); got != omittedIntents {
+		t.Fatalf("derived omitted_intents = %d, want %d", got, omittedIntents)
+	}
+	totals, _ := derived["ledger_totals"].(map[string]any)
+	for key, want := range map[string]int{"open_hypotheses": hypCount, "capabilities_held": capPerGroup, "capabilities_required": capPerGroup} {
+		if got, _ := totals[key].(float64); int(got) != want {
+			t.Fatalf("derived ledger_totals[%s] = %v, want %d", key, totals[key], want)
+		}
+	}
+
+	// Zero omission counts stay backwards-compatible: omitted from JSON and render.
+	empty := TaskBrief{
+		ActiveGoals:           []map[string]any{},
+		OpenAndRunningIntents: []map[string]any{},
+		LeaseStatus:           []intercept.LeaseStatus{},
+		OpenHypotheses:        []map[string]any{},
+		CapabilitiesHeld:      []map[string]any{},
+		CapabilitiesRequired:  []map[string]any{},
+		LastFacts:             []map[string]any{},
+		LastFindings:          []map[string]any{},
+	}
+	emptyJSON, err := json.Marshal(empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(emptyJSON), "omitted_") {
+		t.Fatalf("zero-value TaskBrief should omit omission counts: %s", emptyJSON)
+	}
+	if renderedEmpty := renderWorkerTaskBrief(empty, newDataEnvelope()); strings.Contains(renderedEmpty, "omitted_") {
+		t.Fatalf("zero-omission render should not emit omitted counts: %s", renderedEmpty)
 	}
 }
 

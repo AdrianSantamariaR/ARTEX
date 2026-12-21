@@ -582,12 +582,30 @@ func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 }
 
 func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[string]any {
+	return t.graphOverviewDataWithOptions(ctx, planning, false)
+}
+
+// graphOverviewDataCompact is the planner fast path: it computes only the
+// control-state keys retained by compactPlannerControlOverview and skips the
+// discarded cold-graph, digest, related-task, continuation and history-list
+// queries entirely.
+func (t *ToolSet) graphOverviewDataCompact(ctx context.Context) map[string]any {
+	return t.graphOverviewDataWithOptions(ctx, true, true)
+}
+
+func (t *ToolSet) graphOverviewDataWithOptions(ctx context.Context, planning, compact bool) map[string]any {
 	out := t.overviewTaskFields(ctx)
 	if ready, err := t.ts.CountReadyIntents(); err == nil {
 		out["frontier_ready"] = ready
 	}
 	if planning {
-		t.planningFocusOverview(ctx, out)
+		if compact {
+			// planning_continuations is discarded by compact mode, so skip its
+			// query and keep only the goal counts that stay in control state.
+			t.compactPlanningFocusOverview(ctx, out)
+		} else {
+			t.planningFocusOverview(ctx, out)
+		}
 	}
 	// lineage from the exploration edges: an intent's parents (what it
 	// derived_from — possibly several facts combined) and its yields (the
@@ -606,21 +624,29 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 			factFrom[e.To] = e.From
 		}
 	}
-	// cold-digest §6: members folded into an active digest are shown via cold_digests
-	// (below), not the flat recent_* lists. `covered` maps member id → its digest id.
-	// §6 render-time revival check: a covered member that has become hot again (a new
-	// intent derived from it) must reappear this round — so `hidden` folds a member out
-	// only when it is covered AND still cold.
-	covered, _ := t.ts.CoveredMembers()
-	// Render-time hot set (ancestor of a live intent / fact under a live intent).
-	// §6 revival check: a covered member that revived (now hot) must NOT stay folded
-	// — hidden() only folds a member out when it is covered AND still cold. Computed
-	// every round (cheap for real graph sizes); nil map degrades safely.
-	var hotAtRender map[int64]bool
-	if cg, _, err := loadColdGraph(t.ts); err == nil {
-		hotAtRender = cg.hotSet()
+	var hidden func(int64) bool
+	if compact {
+		// Compact mode never renders cold_digests or recent_facts, and includes
+		// all recent finished intents in stagnation detection. Skip the unbounded
+		// cold-graph load and digest-coverage lookup entirely.
+		hidden = func(int64) bool { return false }
+	} else {
+		// cold-digest §6: members folded into an active digest are shown via cold_digests
+		// (below), not the flat recent_* lists. `covered` maps member id → its digest id.
+		// §6 render-time revival check: a covered member that has become hot again (a new
+		// intent derived from it) must reappear this round — so `hidden` folds a member out
+		// only when it is covered AND still cold.
+		covered, _ := t.ts.CoveredMembers()
+		// Render-time hot set (ancestor of a live intent / fact under a live intent).
+		// §6 revival check: a covered member that revived (now hot) must NOT stay folded
+		// — hidden() only folds a member out when it is covered AND still cold. Computed
+		// every round (cheap for real graph sizes); nil map degrades safely.
+		var hotAtRender map[int64]bool
+		if cg, _, err := loadColdGraph(t.ts); err == nil {
+			hotAtRender = cg.hotSet()
+		}
+		hidden = func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
 	}
-	hidden := func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
 	const openIntentsCap = 30
 	fr, frErr := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC: top N by priority; real total is in frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
@@ -778,58 +804,60 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 		findingList = append(findingList, m)
 	}
 	out["finding_list"] = findingList
-	// recent_facts: the latest window (≤N) of non-folded facts (factNodes is id-DESC,
-	// i.e. newest first). Ones folded into a digest and still cold (hidden) go through
-	// cold_digests and aren't repeated here. Each entry {id, summary, origin?, source?,
-	// from_intent?, confidence?}; details like evidence via node_detail(id). Older ones
-	// via list_facts.
-	const recentFactsCap = 20
-	recentFacts := make([]map[string]any, 0, recentFactsCap)
-	for _, n := range factNodes {
-		if len(recentFacts) >= recentFactsCap {
-			break
-		}
-		if _, isHyp := isHypothesisNode(n); isHyp {
-			continue
-		}
-		if _, isCap := isCapabilityNode(n); isCap {
-			continue
-		}
-		if hidden(n.ID) {
-			continue // folded into a digest and still cold — see cold_digests
-		}
-		m := compactFact(n) // summary capped at factSummaryMax (#124, F3)
-		if from := factFrom[n.ID]; from > 0 {
-			m["from_intent"] = from // which intent produced this fact
-		}
-		// confidence rides in the overview: lets the planner see at a glance which
-		// conclusion is only inferred (especially negative conclusions — don't treat
-		// them as ironclad); evidence is long, left to node_detail(id).
-		var fp map[string]any
-		if json.Unmarshal(n.Payload, &fp) == nil {
-			if c, ok := fp["confidence"].(string); ok && c != "" {
-				m["confidence"] = c
+	if !compact {
+		// recent_facts: the latest window (≤N) of non-folded facts (factNodes is id-DESC,
+		// i.e. newest first). Ones folded into a digest and still cold (hidden) go through
+		// cold_digests and aren't repeated here. Each entry {id, summary, origin?, source?,
+		// from_intent?, confidence?}; details like evidence via node_detail(id). Older ones
+		// via list_facts.
+		const recentFactsCap = 20
+		recentFacts := make([]map[string]any, 0, recentFactsCap)
+		for _, n := range factNodes {
+			if len(recentFacts) >= recentFactsCap {
+				break
 			}
+			if _, isHyp := isHypothesisNode(n); isHyp {
+				continue
+			}
+			if _, isCap := isCapabilityNode(n); isCap {
+				continue
+			}
+			if hidden(n.ID) {
+				continue // folded into a digest and still cold — see cold_digests
+			}
+			m := compactFact(n) // summary capped at factSummaryMax (#124, F3)
+			if from := factFrom[n.ID]; from > 0 {
+				m["from_intent"] = from // which intent produced this fact
+			}
+			// confidence rides in the overview: lets the planner see at a glance which
+			// conclusion is only inferred (especially negative conclusions — don't treat
+			// them as ironclad); evidence is long, left to node_detail(id).
+			var fp map[string]any
+			if json.Unmarshal(n.Payload, &fp) == nil {
+				if c, ok := fp["confidence"].(string); ok && c != "" {
+					m["confidence"] = c
+				}
+			}
+			recentFacts = append(recentFacts, m)
 		}
-		recentFacts = append(recentFacts, m)
-	}
-	out["recent_facts"] = recentFacts
-	// recent_done_intents: the latest window (≤N) of non-folded finished intents
-	// (recentDone is already id-DESC). For older ones see the done_intents_total count
-	// + node_detail(id).
-	const recentDoneCap = 12
-	if len(recentDone) > recentDoneCap {
-		recentDone = recentDone[:recentDoneCap]
-	}
-	out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf)
-	// cold-digest §6.1: the folded cold region's digest bodies, newest-member first,
-	// capped at N; truncated older digests are given as bare ids (still expandable via
-	// expand_digest) so the cold region's only exit doesn't grow without bound.
-	const coldDigestsCap = 15
-	if cds, more := coldDigestsRecent(t.ts, coldDigestsCap); len(cds) > 0 {
-		out["cold_digests"] = cds // [{id, body, member_count}] — read body directly (§6.1)
-		if len(more) > 0 {
-			out["cold_digests_more"] = more // ids of truncated older digests; expand with expand_digest(id)
+		out["recent_facts"] = recentFacts
+		// recent_done_intents: the latest window (≤N) of non-folded finished intents
+		// (recentDone is already id-DESC). For older ones see the done_intents_total count
+		// + node_detail(id).
+		const recentDoneCap = 12
+		if len(recentDone) > recentDoneCap {
+			recentDone = recentDone[:recentDoneCap]
+		}
+		out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf)
+		// cold-digest §6.1: the folded cold region's digest bodies, newest-member first,
+		// capped at N; truncated older digests are given as bare ids (still expandable via
+		// expand_digest) so the cold region's only exit doesn't grow without bound.
+		const coldDigestsCap = 15
+		if cds, more := coldDigestsRecent(t.ts, coldDigestsCap); len(cds) > 0 {
+			out["cold_digests"] = cds // [{id, body, member_count}] — read body directly (§6.1)
+			if len(more) > 0 {
+				out["cold_digests_more"] = more // ids of truncated older digests; expand with expand_digest(id)
+			}
 		}
 	}
 	// Direct source tasks are a live, read-only blackboard view. Keep their
@@ -843,7 +871,9 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 	openHyp, closedHyp := t.hypothesisOverview()
 	putLedger(out, "open_hypotheses", openHyp)
 	putLedger(out, "closed_hypotheses", closedHyp)
-	out["related_tasks"] = t.relatedTaskOverviews()
+	if !compact {
+		out["related_tasks"] = t.relatedTaskOverviews()
+	}
 	// coverage: a rough reference for asset test coverage — among the assets inside
 	// the scope (task_scope), the share touched by facts + by_type (total/tested per
 	// type). To see the concrete untested assets, the agent calls list_untested_assets

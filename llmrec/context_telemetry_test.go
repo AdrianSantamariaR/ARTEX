@@ -562,6 +562,63 @@ func TestContextCallKindClassification(t *testing.T) {
 	}
 }
 
+func TestCallKindExplicitOverride(t *testing.T) {
+	if got := CallKindFrom(nil); got != "" {
+		t.Fatalf("CallKindFrom(nil) = %q, want empty", got)
+	}
+	base := context.Background()
+	if got := CallKindFrom(base); got != "" {
+		t.Fatalf("CallKindFrom(background) = %q, want empty", got)
+	}
+	if got := WithCallKind(base, "   "); CallKindFrom(got) != "" {
+		t.Fatalf("blank WithCallKind set an override: %q", CallKindFrom(got))
+	}
+	ctx := WithCallKind(base, "  summary  ")
+	if got := CallKindFrom(ctx); got != "summary" {
+		t.Fatalf("CallKindFrom(WithCallKind summary) = %q, want summary", got)
+	}
+	// Explicit call kind and worker lane overrides are independent.
+	ctx2 := WithWorker(WithCallKind(base, "summary"), "judge")
+	if got := CallKindFrom(ctx2); got != "summary" {
+		t.Fatalf("CallKindFrom after WithWorker = %q, want summary", got)
+	}
+	if got := workerFrom(ctx2); got != "judge" {
+		t.Fatalf("workerFrom after WithCallKind = %q, want judge", got)
+	}
+
+	tools := []llm.ToolSchema{{Name: "Bash"}}
+	// Heuristic would classify a tool-bearing worker call as "main"; the explicit
+	// override wins even when len(req.Tools) > 0.
+	if got := callKindFor(base, "worker", "exp1-worker-i1", tools); got != "main" {
+		t.Fatalf("callKindFor without override = %q, want main", got)
+	}
+	if got := callKindFor(ctx, "worker", "exp1-worker-i1", tools); got != "summary" {
+		t.Fatalf("callKindFor with summary override = %q, want summary", got)
+	}
+	if got := callKindFor(base, "worker", "exp1-worker-i1", nil); got != "summary" {
+		t.Fatalf("callKindFor tool-less fallback = %q, want summary", got)
+	}
+}
+
+func TestMeasureContextPrefixHashNilVsEmptyTools(t *testing.T) {
+	reqNil := llm.CompletionRequest{
+		System:          []string{"STATIC"},
+		DynamicBoundary: 1,
+		Tools:           nil,
+		Messages:        []llm.Message{llm.UserText("hi")},
+	}
+	reqEmpty := reqNil
+	reqEmpty.Tools = []llm.ToolSchema{}
+	mNil := MeasureContext(reqNil)
+	mEmpty := MeasureContext(reqEmpty)
+	if mNil.PrefixHash != mEmpty.PrefixHash {
+		t.Fatalf("PrefixHash differs between nil and empty Tools: %q vs %q", mNil.PrefixHash, mEmpty.PrefixHash)
+	}
+	if mNil.ToolCount != 0 || mEmpty.ToolCount != 0 || mNil.ToolsBytes != 0 || mEmpty.ToolsBytes != 0 {
+		t.Fatalf("tool metrics differ: nil=%+v empty=%+v", mNil, mEmpty)
+	}
+}
+
 func containsSubstr(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

@@ -1,0 +1,791 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"iter"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/compaction"
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
+)
+
+// convTestProvider is a scriptable provider that records every request plus the
+// explicit llmrec call-kind attached to its context.
+type convRecordedCall struct {
+	req      llm.CompletionRequest
+	callKind string
+}
+
+type convTestProvider struct {
+	mu      sync.Mutex
+	calls   []convRecordedCall
+	respond func(callIndex int, ctx context.Context, req llm.CompletionRequest) (llm.Message, error)
+}
+
+func (p *convTestProvider) record(ctx context.Context, req llm.CompletionRequest) (int, llm.Message, error) {
+	p.mu.Lock()
+	idx := len(p.calls)
+	p.calls = append(p.calls, convRecordedCall{req: req, callKind: llmrec.CallKindFrom(ctx)})
+	fn := p.respond
+	p.mu.Unlock()
+	if fn == nil {
+		return idx, llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("ok")}}, nil
+	}
+	msg, err := fn(idx, ctx, req)
+	return idx, msg, err
+}
+
+func convYieldMessage(yield func(llm.StreamEvent, error) bool, msg llm.Message) bool {
+	if !yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
+		return false
+	}
+	stop := "end_turn"
+	for _, b := range msg.Content {
+		switch b.Type {
+		case llm.BlockText:
+			if b.Text != "" && !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: b.Text}, nil) {
+				return false
+			}
+		case llm.BlockThinking:
+			if b.Thinking != "" && !yield(llm.StreamEvent{Type: llm.SEThinkingDelta, Text: b.Thinking}, nil) {
+				return false
+			}
+		case llm.BlockToolUse:
+			stop = "tool_use"
+			if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: b.ID, ToolName: b.Name}, nil) {
+				return false
+			}
+			if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: string(b.Input)}, nil) {
+				return false
+			}
+		}
+	}
+	if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: stop}, nil) {
+		return false
+	}
+	yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	return true
+}
+
+func (p *convTestProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	_, msg, err := p.record(ctx, req)
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if err != nil {
+			yield(llm.StreamEvent{}, err)
+			return
+		}
+		convYieldMessage(yield, msg)
+	}
+}
+
+func (p *convTestProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	_, msg, err := p.record(ctx, req)
+	if err != nil {
+		return llm.Message{}, "", llm.Usage{}, err
+	}
+	stop := "end_turn"
+	if messageHasToolUse(msg) {
+		stop = "tool_use"
+	}
+	return msg, stop, llm.Usage{}, nil
+}
+
+func (p *convTestProvider) recorded() []convRecordedCall {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]convRecordedCall, len(p.calls))
+	copy(out, p.calls)
+	return out
+}
+
+type convStubCompactor struct{}
+
+func (convStubCompactor) Pre(_ context.Context, msgs []llm.Message, _ int) []llm.Message {
+	return msgs
+}
+func (convStubCompactor) Reactive(_ context.Context, msgs []llm.Message) ([]llm.Message, bool) {
+	return msgs, false
+}
+func (convStubCompactor) IsOverflow(error) bool { return false }
+
+func convPlainConversation(n int) []llm.Message {
+	msgs := make([]llm.Message, 0, n)
+	for i := 0; i < n; i++ {
+		if i%2 == 0 {
+			msgs = append(msgs, llm.UserText(fmt.Sprintf("user %d", i)))
+		} else {
+			msgs = append(msgs, llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock(fmt.Sprintf("assistant %d", i))},
+			})
+		}
+	}
+	return msgs
+}
+
+func convAppendBashExchange(msgs []llm.Message, id string, resultChars int) []llm.Message {
+	msgs = append(msgs, llm.Message{
+		Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{{
+			Type:  llm.BlockToolUse,
+			ID:    id,
+			Name:  "Bash",
+			Input: json.RawMessage(`{"command":"echo test"}`),
+		}},
+	})
+	msgs = append(msgs, llm.Message{
+		Role: llm.RoleUser,
+		Content: []llm.ContentBlock{
+			llm.ToolResultText(id, strings.Repeat("x", resultChars), false),
+		},
+	})
+	return msgs
+}
+
+func convClearedResults(msgs []llm.Message) int {
+	n := 0
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolResult && len(b.Content) == 1 &&
+				b.Content[0].Type == llm.BlockText &&
+				b.Content[0].Text == "[Old tool result content cleared]" {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func convResultTextFor(msgs []llm.Message, toolUseID string) (string, bool) {
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type != llm.BlockToolResult || b.ToolUseID != toolUseID {
+				continue
+			}
+			if len(b.Content) == 0 {
+				return "", true
+			}
+			return b.Content[0].Text, true
+		}
+	}
+	return "", false
+}
+
+func TestConvCompactMicroCompactionHysteresis(t *testing.T) {
+	summaryCalls := 0
+	cfg := compaction.Config{ContextWindow: 300000, MaxOutputTokens: 8000}
+	applyCompactionDefaults(&cfg)
+	summarizer := func(context.Context, []llm.Message) (string, error) {
+		summaryCalls++
+		return "Summary:\nunexpected", nil
+	}
+	inner := compaction.New(cfg, summarizer)
+	c := newCacheAwareCompactor(cfg, inner)
+
+	msgs := []llm.Message{llm.UserText("launch")}
+	for i := 0; i < 6; i++ {
+		msgs = convAppendBashExchange(msgs, fmt.Sprintf("call_%d", i), 110000)
+	}
+	micro := c.microThreshold()
+	auto := c.autoThreshold()
+	step := c.hysteresisStep()
+	tok1 := micro + 1000
+	if tok1 >= auto || c.predictiveOver(tok1) {
+		t.Fatalf("test setup: tok1=%d must be in the micro-only band (auto=%d)", tok1, auto)
+	}
+
+	// 1. Crossing microThreshold clears the one oldest compactable result.
+	out := c.Pre(context.Background(), msgs, tok1)
+	if got := convClearedResults(out); got != 1 {
+		t.Fatalf("after crossing microThreshold cleared results = %d, want 1", got)
+	}
+	if txt, _ := convResultTextFor(out, "call_0"); txt != "[Old tool result content cleared]" {
+		t.Fatalf("call_0 result = %q, want cleared marker", txt)
+	}
+	if txt, _ := convResultTextFor(out, "call_1"); txt == "[Old tool result content cleared]" {
+		t.Fatalf("call_1 was cleared too early")
+	}
+	afterTok := compaction.EstimateTokens(llm.MessagesForAPI(out)) * 4 / 3
+	wantNext := max(micro+1, afterTok+step)
+	if c.nextMicroTok != wantNext {
+		t.Fatalf("nextMicroTok = %d, want %d (afterTok=%d step=%d)", c.nextMicroTok, wantNext, afterTok, step)
+	}
+	if c.nextMicroTok <= micro+1000 {
+		t.Fatalf("test setup: nextMicroTok=%d must be meaningfully above microThreshold=%d", c.nextMicroTok, micro)
+	}
+
+	// 2. Subsequent turns below nextMicroTok preserve the exact slice (cache).
+	tok2 := micro + (c.nextMicroTok-micro)/2
+	if tok2 <= micro || tok2 >= c.nextMicroTok || tok2 >= auto || c.predictiveOver(tok2) {
+		t.Fatalf("test setup: tok2=%d not in hysteresis skip band (micro=%d next=%d)", tok2, micro, c.nextMicroTok)
+	}
+	out2 := c.Pre(context.Background(), out, tok2)
+	if len(out2) == 0 || &out2[0] != &out[0] {
+		t.Fatalf("hysteresis skip did not return the exact input slice")
+	}
+	if got := convClearedResults(out2); got != 1 {
+		t.Fatalf("skip turn changed cleared results = %d, want 1", got)
+	}
+	if txt, _ := convResultTextFor(out2, "call_1"); txt == "[Old tool result content cleared]" {
+		t.Fatalf("skip turn unexpectedly cleared call_1")
+	}
+
+	// 3. Once tok >= nextMicroTok, micro-compaction fires again and clears the
+	// next oldest result (a new compactable exchange was added).
+	msgs3 := convAppendBashExchange(append([]llm.Message(nil), out2...), "call_6", 30000)
+	target := c.nextMicroTok
+	if target >= auto || c.predictiveOver(target) {
+		t.Fatalf("test setup: nextMicroTok=%d leaves micro-only band (auto=%d)", target, auto)
+	}
+	out3 := c.Pre(context.Background(), msgs3, target)
+	if got := convClearedResults(out3); got != 2 {
+		t.Fatalf("after firing at nextMicroTok cleared results = %d, want 2", got)
+	}
+	if txt, _ := convResultTextFor(out3, "call_1"); txt != "[Old tool result content cleared]" {
+		t.Fatalf("call_1 result = %q, want cleared marker after second firing", txt)
+	}
+	if summaryCalls != 0 {
+		t.Fatalf("summarizer called %d times in micro-only band, want 0", summaryCalls)
+	}
+}
+
+func TestConvCompactAutoCompactAlwaysWinsAtThresholdAndPredictive(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tok  func(c *cacheAwareCompactor) int
+	}{
+		{
+			name: "at_auto_threshold",
+			tok:  func(c *cacheAwareCompactor) int { return c.autoThreshold() },
+		},
+		{
+			name: "predictive_over",
+			tok:  func(c *cacheAwareCompactor) int { return c.effectiveWindow() - c.maxTurnGrowth() + 1 },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			summaryCalls := 0
+			cfg := compaction.Config{ContextWindow: 100000, MaxOutputTokens: 8000}
+			applyCompactionDefaults(&cfg)
+			inner := compaction.New(cfg, func(context.Context, []llm.Message) (string, error) {
+				summaryCalls++
+				return "Summary:\nAUTO", nil
+			})
+			c := newCacheAwareCompactor(cfg, inner)
+			// A huge hysteresis window would skip micro-compaction; auto compaction
+			// must still run at the threshold / when predictiveOver.
+			c.nextMicroTok = 1 << 30
+			msgs := convPlainConversation(12)
+			tok := tc.tok(c)
+			if tok <= c.microThreshold() {
+				t.Fatalf("test setup: tok=%d not above microThreshold=%d", tok, c.microThreshold())
+			}
+			out := c.Pre(context.Background(), msgs, tok)
+			if got := countBoundaries(out); got != 1 {
+				t.Fatalf("boundaries = %d, want 1 (AutoCompact did not run)", got)
+			}
+			if summaryCalls != 1 {
+				t.Fatalf("summarizer calls = %d, want 1", summaryCalls)
+			}
+			if c.nextMicroTok != 0 {
+				t.Fatalf("nextMicroTok = %d, want reset to 0 after new boundary", c.nextMicroTok)
+			}
+		})
+	}
+}
+
+func TestCacheAwareCompactionForkedSummaryReusesLivePrefix(t *testing.T) {
+	t.Setenv(CacheAwareCompactionEnv, "")
+	prov := &convTestProvider{
+		respond: func(_ int, ctx context.Context, _ llm.CompletionRequest) (llm.Message, error) {
+			if llmrec.CallKindFrom(ctx) == "summary" {
+				return llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.TextBlock("<analysis>scratch</analysis><summary>cache digest</summary>")},
+				}, nil
+			}
+			return llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock("live")},
+			}, nil
+		},
+	}
+	opts := &agentcore.Options{
+		Provider:   prov,
+		Compaction: &compaction.Config{ContextWindow: 100000},
+		MaxTokens:  12000,
+	}
+	origCompaction := opts.Compaction
+	installCacheAwareCompactor(opts)
+	if opts.Compaction != nil {
+		t.Fatalf("Compaction was not cleared after installing cache-aware compactor")
+	}
+	if opts.Compactor == nil {
+		t.Fatal("Compactor was not installed")
+	}
+	c, ok := opts.Compactor.(*cacheAwareCompactor)
+	if !ok {
+		t.Fatalf("Compactor = %T, want *cacheAwareCompactor", opts.Compactor)
+	}
+	if c.cfg.MaxOutputTokens != 12000 {
+		t.Fatalf("aligned MaxOutputTokens = %d, want 12000", c.cfg.MaxOutputTokens)
+	}
+	if origCompaction.MaxOutputTokens != 0 {
+		t.Fatalf("caller's Compaction config was mutated: MaxOutputTokens=%d", origCompaction.MaxOutputTokens)
+	}
+	snapProv, ok := opts.Provider.(*prefixSnapshotProvider)
+	if !ok {
+		t.Fatalf("Provider = %T, want *prefixSnapshotProvider", opts.Provider)
+	}
+
+	reminder := llm.UserText("<system-reminder>\n# currentDate\nToday's date is 2026-12-21.\nINTENT\n</system-reminder>")
+	liveTools := []llm.ToolSchema{{
+		Name:        "Bash",
+		Description: "Run shell command",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command": map[string]any{"type": "string"},
+			},
+		},
+	}}
+	liveReq := llm.CompletionRequest{
+		System:          []string{"STATIC SYS", "DYNAMIC SYS"},
+		DynamicBoundary: 1,
+		Tools:           liveTools,
+		Messages:        []llm.Message{reminder, llm.UserText("launch")},
+	}
+	for range snapProv.Stream(context.Background(), liveReq) {
+	}
+
+	msgs := convPlainConversation(12)
+	out := c.Pre(context.Background(), msgs, c.autoThreshold())
+	if got := countBoundaries(out); got != 1 {
+		t.Fatalf("boundaries after auto-compact = %d, want 1", got)
+	}
+	foundDigest := false
+	for _, m := range out {
+		if m.Role == llm.RoleUser && strings.Contains(m.Text(), "Summary:\ncache digest") {
+			foundDigest = true
+		}
+	}
+	if !foundDigest {
+		t.Fatal("compacted output missing formatted cache digest summary")
+	}
+
+	calls := prov.recorded()
+	if len(calls) != 2 {
+		t.Fatalf("provider calls = %d, want 2 (live + forked summary)", len(calls))
+	}
+	if calls[0].callKind != "" {
+		t.Fatalf("live call kind = %q, want empty", calls[0].callKind)
+	}
+	fork := calls[1]
+	if fork.callKind != "summary" {
+		t.Fatalf("fork call kind = %q, want summary", fork.callKind)
+	}
+	if !reflect.DeepEqual(fork.req.System, liveReq.System) {
+		t.Fatalf("fork System = %#v, want %#v", fork.req.System, liveReq.System)
+	}
+	if fork.req.DynamicBoundary != liveReq.DynamicBoundary {
+		t.Fatalf("fork DynamicBoundary = %d, want %d", fork.req.DynamicBoundary, liveReq.DynamicBoundary)
+	}
+	if !reflect.DeepEqual(fork.req.Tools, liveReq.Tools) {
+		t.Fatalf("fork Tools differ from live tools")
+	}
+	if fork.req.MaxTokens != 12000 {
+		t.Fatalf("fork MaxTokens = %d, want 12000", fork.req.MaxTokens)
+	}
+	if len(fork.req.Messages) != len(msgs)-c.cfg.KeepRecent+2 {
+		t.Fatalf("fork messages = %d, want %d (reminder + summarized head + prompt)",
+			len(fork.req.Messages), len(msgs)-c.cfg.KeepRecent+2)
+	}
+	if !reflect.DeepEqual(fork.req.Messages[0], reminder) {
+		t.Fatalf("fork messages[0] = %#v, want captured system-reminder", fork.req.Messages[0])
+	}
+	for i := 1; i < len(fork.req.Messages)-1; i++ {
+		if !reflect.DeepEqual(fork.req.Messages[i], msgs[i-1]) {
+			t.Fatalf("fork head message %d differs from live conversation", i)
+		}
+	}
+	reminderCount := 0
+	for _, m := range fork.req.Messages {
+		if strings.HasPrefix(m.Text(), "<system-reminder>") {
+			reminderCount++
+		}
+	}
+	if reminderCount != 1 {
+		t.Fatalf("fork reminder count = %d, want 1", reminderCount)
+	}
+	prompt := fork.req.Messages[len(fork.req.Messages)-1].Text()
+	for _, want := range []string{"Do NOT call any tools", "<analysis>", "<summary>", "summarizing the conversation for continuation"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("fork summary prompt missing %q", want)
+		}
+	}
+}
+
+func TestCacheAwareSummaryRequestPairsToolsAndDedupesReminder(t *testing.T) {
+	prov := &convTestProvider{
+		respond: func(_ int, _ context.Context, _ llm.CompletionRequest) (llm.Message, error) {
+			return llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock("<summary>paired</summary>")},
+			}, nil
+		},
+	}
+	reminder := llm.UserText("<system-reminder>\n# currentDate\nToday's date is 2026-12-21.\n</system-reminder>")
+	snap := prefixSnapshot{
+		Valid:           true,
+		System:          []string{"SYS"},
+		DynamicBoundary: 1,
+		Tools:           []llm.ToolSchema{{Name: "Bash", Description: "run"}},
+		Reminder:        &reminder,
+	}
+	msgs := []llm.Message{
+		reminder,
+		llm.UserText("hello"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
+			Type: llm.BlockToolUse, ID: "dangling-use", Name: "Bash", Input: json.RawMessage(`{}`),
+		}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultText("orphan-result", "orphan", false),
+		}},
+	}
+	got, toolUse, err := runCacheSafeSummary(context.Background(), prov, snap, msgs, 8000, false)
+	if err != nil || toolUse {
+		t.Fatalf("runCacheSafeSummary = (%q, toolUse=%v, err=%v)", got, toolUse, err)
+	}
+	if got != "<summary>paired</summary>" {
+		t.Fatalf("raw summary text = %q", got)
+	}
+	calls := prov.recorded()
+	if len(calls) != 1 {
+		t.Fatalf("provider calls = %d, want 1", len(calls))
+	}
+	req := calls[0].req
+	if len(req.Messages) != 3 {
+		t.Fatalf("request messages = %d, want 3 (reminder, hello, prompt)", len(req.Messages))
+	}
+	if !reflect.DeepEqual(req.Messages[0], reminder) {
+		t.Fatalf("messages[0] = %#v, want single reminder", req.Messages[0])
+	}
+	if req.Messages[1].Text() != "hello" {
+		t.Fatalf("messages[1] = %q, want hello", req.Messages[1].Text())
+	}
+	for i, m := range req.Messages {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolUse || b.Type == llm.BlockToolResult {
+				t.Fatalf("message %d still carries dangling tool block %+v", i, b)
+			}
+		}
+	}
+	if calls[0].callKind != "summary" {
+		t.Fatalf("call kind = %q, want summary", calls[0].callKind)
+	}
+	if !reflect.DeepEqual(req.System, snap.System) || !reflect.DeepEqual(req.Tools, snap.Tools) || req.DynamicBoundary != snap.DynamicBoundary {
+		t.Fatalf("fork prefix differs from snapshot")
+	}
+}
+
+func TestCacheAwareSummaryFallsBackOnToolUseErrorOverflowAndEmpty(t *testing.T) {
+	liveReminder := llm.UserText("<system-reminder>\n# currentDate\nToday's date is 2026-12-21.\n</system-reminder>")
+	liveTools := []llm.ToolSchema{{Name: "Bash", Description: "run"}}
+	liveReq := llm.CompletionRequest{
+		System:          []string{"LIVE SYSTEM"},
+		DynamicBoundary: 1,
+		Tools:           liveTools,
+		Messages:        []llm.Message{liveReminder, llm.UserText("launch")},
+	}
+	summaryMsg := llm.Message{
+		Role:    llm.RoleAssistant,
+		Content: []llm.ContentBlock{llm.TextBlock("<analysis>x</analysis><summary>fallback ok</summary>")},
+	}
+	for _, tc := range []struct {
+		name         string
+		nonStreaming bool
+		wantCalls    int
+		respond      func(idx int) (llm.Message, error)
+	}{
+		{
+			name:      "tool_use_stream",
+			wantCalls: 2,
+			respond: func(idx int) (llm.Message, error) {
+				if idx == 0 {
+					return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
+						Type: llm.BlockToolUse, ID: "tool-1", Name: "Bash", Input: json.RawMessage(`{}`),
+					}}}, nil
+				}
+				return summaryMsg, nil
+			},
+		},
+		{
+			name:      "error_stream",
+			wantCalls: 2,
+			respond: func(idx int) (llm.Message, error) {
+				if idx == 0 {
+					return llm.Message{}, errors.New("upstream 500")
+				}
+				return summaryMsg, nil
+			},
+		},
+		{
+			name:         "error_complete",
+			nonStreaming: true,
+			wantCalls:    2,
+			respond: func(idx int) (llm.Message, error) {
+				if idx == 0 {
+					return llm.Message{}, errors.New("upstream 500")
+				}
+				return summaryMsg, nil
+			},
+		},
+		{
+			name:      "empty_stream",
+			wantCalls: 2,
+			respond: func(idx int) (llm.Message, error) {
+				if idx == 0 {
+					return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("   ")}}, nil
+				}
+				return summaryMsg, nil
+			},
+		},
+		{
+			name:      "overflow_stream",
+			wantCalls: 3,
+			respond: func(idx int) (llm.Message, error) {
+				if idx < 2 {
+					return llm.Message{}, errors.New("prompt is too long")
+				}
+				return summaryMsg, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &convTestProvider{
+				respond: func(idx int, _ context.Context, _ llm.CompletionRequest) (llm.Message, error) {
+					return tc.respond(idx)
+				},
+			}
+			snapProv := &prefixSnapshotProvider{inner: prov}
+			snapProv.capture(context.Background(), liveReq)
+			cfg := compaction.Config{ContextWindow: 100000, MaxOutputTokens: 8000}
+			summarizer := newCacheSafeSummarizer(prov, snapProv, cfg, tc.nonStreaming)
+
+			got, err := summarizer(context.Background(), convPlainConversation(6))
+			if err != nil {
+				t.Fatalf("summarizer error: %v", err)
+			}
+			if got != "Summary:\nfallback ok" {
+				t.Fatalf("summarizer = %q, want fallback formatted summary", got)
+			}
+			calls := prov.recorded()
+			if len(calls) != tc.wantCalls {
+				t.Fatalf("provider calls = %d, want %d", len(calls), tc.wantCalls)
+			}
+			first := calls[0]
+			if first.callKind != "summary" {
+				t.Fatalf("first call kind = %q, want summary", first.callKind)
+			}
+			if !reflect.DeepEqual(first.req.System, liveReq.System) ||
+				!reflect.DeepEqual(first.req.Tools, liveReq.Tools) ||
+				first.req.DynamicBoundary != liveReq.DynamicBoundary {
+				t.Fatalf("forked attempt did not carry live prefix")
+			}
+			if len(first.req.Messages) == 0 || !reflect.DeepEqual(first.req.Messages[0], liveReminder) {
+				t.Fatalf("forked attempt missing live system reminder")
+			}
+			for i, call := range calls {
+				if call.callKind != "summary" {
+					t.Fatalf("call %d kind = %q, want summary", i, call.callKind)
+				}
+			}
+			last := calls[len(calls)-1]
+			if len(last.req.Tools) != 0 {
+				t.Fatalf("fallback call carried %d tools, want 0", len(last.req.Tools))
+			}
+			if len(last.req.System) == 0 || !strings.Contains(last.req.System[0], "summarizing conversations") {
+				t.Fatalf("fallback System = %#v, want Norma summary system prompt", last.req.System)
+			}
+		})
+	}
+}
+
+func TestCacheAwareCompactionOptOutAndNoaUntouched(t *testing.T) {
+	for _, tc := range []struct {
+		val  string
+		want bool
+	}{
+		{"", true},
+		{"1", true},
+		{"true", true},
+		{"on", true},
+		{"yes", true},
+		{"0", false},
+		{"false", false},
+		{"FALSE", false},
+		{" off ", false},
+		{"no", false},
+	} {
+		t.Run("env_"+tc.val, func(t *testing.T) {
+			t.Setenv(CacheAwareCompactionEnv, tc.val)
+			if got := cacheAwareCompactionEnabled(); got != tc.want {
+				t.Fatalf("cacheAwareCompactionEnabled(%q) = %v, want %v", tc.val, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("opt_out_leaves_compaction_untouched", func(t *testing.T) {
+		t.Setenv(CacheAwareCompactionEnv, "0")
+		prov := &convTestProvider{}
+		comp := &compaction.Config{ContextWindow: 100000}
+		opts := &agentcore.Options{Provider: prov, Compaction: comp}
+		installCacheAwareCompactor(opts)
+		if opts.Compactor != nil {
+			t.Fatalf("Compactor = %T, want nil under opt-out", opts.Compactor)
+		}
+		if opts.Compaction != comp {
+			t.Fatalf("Compaction was changed under opt-out")
+		}
+		if opts.Provider != llm.Provider(prov) {
+			t.Fatalf("Provider = %T, want untouched raw provider", opts.Provider)
+		}
+	})
+
+	t.Run("noa_compactor_untouched", func(t *testing.T) {
+		t.Setenv(CacheAwareCompactionEnv, "")
+		prov := &convTestProvider{}
+		comp := &compaction.Config{ContextWindow: 100000}
+		noaComp := &convStubCompactor{}
+		opts := &agentcore.Options{Provider: prov, Compaction: comp, Compactor: noaComp}
+		installCacheAwareCompactor(opts)
+		if opts.Compactor != noaComp {
+			t.Fatalf("Compactor = %T, want existing NOA compactor untouched", opts.Compactor)
+		}
+		if opts.Compaction != comp {
+			t.Fatalf("Compaction was changed when Compactor was already set")
+		}
+		if opts.Provider != llm.Provider(prov) {
+			t.Fatalf("Provider = %T, want untouched provider when Compactor was already set", opts.Provider)
+		}
+	})
+}
+
+func TestCacheAwareSummaryDoesNotInterfereWithSettlementGuard(t *testing.T) {
+	settle := &harness.Settlement{Prompt: "SETTLE_NOW"}
+
+	t.Run("summary_call_skips_observe", func(t *testing.T) {
+		for _, mode := range []string{"stream", "complete"} {
+			t.Run(mode, func(t *testing.T) {
+				prov := &convTestProvider{}
+				var settling atomic.Bool
+				p := wrapSettlementGuardProvider(prov, &settling, settle).(*settlementGuardProvider)
+				summaryCtx := llmrec.WithCallKind(context.Background(), "summary")
+				req := llm.CompletionRequest{
+					Tools:    []llm.ToolSchema{{Name: "Bash"}},
+					Messages: []llm.Message{llm.UserText("launch"), llm.UserText("SETTLE_NOW")},
+				}
+				call := func(ctx context.Context) {
+					t.Helper()
+					if mode == "stream" {
+						for range p.Stream(ctx, req) {
+						}
+					} else if _, _, _, err := p.Complete(ctx, req); err != nil {
+						t.Fatalf("Complete: %v", err)
+					}
+				}
+				call(summaryCtx)
+				if settling.Load() || p.seenModel.Load() {
+					t.Fatalf("summary call touched guard: settling=%v seenModel=%v", settling.Load(), p.seenModel.Load())
+				}
+				// Control: the same request without the summary call kind arms settling.
+				call(context.Background())
+				call(context.Background())
+				if !settling.Load() {
+					t.Fatal("control request without summary call kind did not arm settling")
+				}
+			})
+		}
+	})
+
+	t.Run("forked_summary_does_not_arm_settling", func(t *testing.T) {
+		prov := &convTestProvider{
+			respond: func(_ int, ctx context.Context, _ llm.CompletionRequest) (llm.Message, error) {
+				if llmrec.CallKindFrom(ctx) == "summary" {
+					return llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock("<summary>guarded</summary>")},
+					}, nil
+				}
+				return llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.TextBlock("live")},
+				}, nil
+			},
+		}
+		var settling atomic.Bool
+		guarded := wrapSettlementGuardProvider(prov, &settling, settle)
+		snapProv := &prefixSnapshotProvider{inner: guarded}
+		liveReq := llm.CompletionRequest{
+			System: []string{"LIVE"},
+			Tools:  []llm.ToolSchema{{Name: "Bash"}},
+			Messages: []llm.Message{
+				llm.UserText("<system-reminder>\n# currentDate\nToday's date is 2026-12-21.\n</system-reminder>"),
+				llm.UserText("launch"),
+			},
+		}
+		for range snapProv.Stream(context.Background(), liveReq) {
+		}
+		if settling.Load() {
+			t.Fatal("live call unexpectedly armed settling")
+		}
+
+		cfg := compaction.Config{ContextWindow: 100000, MaxOutputTokens: 8000}
+		applyCompactionDefaults(&cfg)
+		inner := compaction.New(cfg, newCacheSafeSummarizer(guarded, snapProv, cfg, false))
+		c := newCacheAwareCompactor(cfg, inner)
+
+		// Head (before the 8-message recent tail) ends with the settlement prompt;
+		// a forked summary request appends its prompt after it, so a guard that
+		// observed the fork would see the settlement prompt and arm.
+		msgs := []llm.Message{llm.UserText("launch"), llm.UserText("SETTLE_NOW")}
+		for i := 0; i < 8; i++ {
+			if i%2 == 0 {
+				msgs = append(msgs, llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.TextBlock(fmt.Sprintf("a%d", i))},
+				})
+			} else {
+				msgs = append(msgs, llm.UserText(fmt.Sprintf("u%d", i)))
+			}
+		}
+		out := c.Pre(context.Background(), msgs, c.autoThreshold())
+		if countBoundaries(out) != 1 {
+			t.Fatalf("boundaries = %d, want 1 (auto-compact fork did not run)", countBoundaries(out))
+		}
+		if settling.Load() {
+			t.Fatal("cache-safe forked summary armed settling")
+		}
+		calls := prov.recorded()
+		if len(calls) < 2 {
+			t.Fatalf("provider calls = %d, want live + summary", len(calls))
+		}
+		fork := calls[len(calls)-1]
+		if fork.callKind != "summary" {
+			t.Fatalf("fork call kind = %q, want summary", fork.callKind)
+		}
+		if len(fork.req.Tools) == 0 {
+			t.Fatal("fork request unexpectedly carried no tools")
+		}
+	})
+}

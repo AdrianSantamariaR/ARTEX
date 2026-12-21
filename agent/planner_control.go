@@ -240,6 +240,15 @@ func compactPlannerTaskCredentials(v any) ([]map[string]any, int) {
 	return ordered, total
 }
 
+// compactLedgerTotal returns the size of a ledger whose overview list putLedger
+// may already have cut: its recorded total, or the length of the list.
+func compactLedgerTotal(full map[string]any, key string, listed int) int {
+	if total, ok := full[key+"_total"].(int); ok && total > listed {
+		return total
+	}
+	return listed
+}
+
 // compactPlannerControlOverview returns the allowlisted control-state subset of a
 // full graph overview, with the planner-facing hypothesis and credential blocks
 // compacted/redacted into newly allocated maps and slices. It never mutates the
@@ -254,6 +263,7 @@ func compactPlannerControlOverview(full map[string]any) map[string]any {
 		switch key {
 		case "closed_hypotheses":
 			list, total := compactPlannerClosedHypotheses(value)
+			total = compactLedgerTotal(full, key, total)
 			out[key] = list
 			out["closed_hypotheses_total"] = total
 			if total > compactPlannerMaxClosedHypotheses {
@@ -263,6 +273,7 @@ func compactPlannerControlOverview(full map[string]any) map[string]any {
 			}
 		case "open_hypotheses":
 			list, total := compactPlannerBoundedRecords(value, compactPlannerMaxOpenHypotheses, compactPlannerMaxHypothesisFieldRunes, compactHypothesisTruncFields)
+			total = compactLedgerTotal(full, key, total)
 			out[key] = list
 			out["open_hypotheses_total"] = total
 			if total > compactPlannerMaxOpenHypotheses {
@@ -272,6 +283,7 @@ func compactPlannerControlOverview(full map[string]any) map[string]any {
 			}
 		case "capabilities_held", "capabilities_required", "capabilities_closed":
 			list, total := compactPlannerBoundedRecords(value, compactPlannerMaxCapabilitiesPerGroup, compactPlannerMaxCapabilityFieldRunes, compactCapabilityTruncFields)
+			total = compactLedgerTotal(full, key, total)
 			out[key] = list
 			out[key+"_total"] = total
 			if total > compactPlannerMaxCapabilitiesPerGroup {
@@ -298,14 +310,27 @@ func compactPlannerControlOverview(full map[string]any) map[string]any {
 	return out
 }
 
+// compactPlanningFocusOverview keeps the control-state goal counts from
+// planningFocusOverview but skips the planning_continuations query, whose list
+// is discarded by the compact planner view.
+func (t *ToolSet) compactPlanningFocusOverview(ctx context.Context, out map[string]any) {
+	total, open, err := t.ts.PlanningGoalCounts(ctx)
+	if err != nil {
+		out["goals_count_error"] = "Goal counts unavailable; do not infer completion from the recent window."
+	} else {
+		out["goals_total"] = total
+		out["open_goals_total"] = open
+		out["goals_order"] = "open goals first; if open_goals_total exceeds visible open entries, use list_goals with state=open and pagination"
+	}
+}
+
 // plannerOverviewData selects the planner's overview payload for one round and
 // reports whether compact mode was used.
 func plannerOverviewData(ctx context.Context, tsx *ToolSet) (map[string]any, bool) {
-	full := tsx.graphOverviewDataFor(ctx, true)
 	if !plannerCompactViewEnabled() {
-		return compactPlannerOverviewHistory(full), false
+		return compactPlannerOverviewHistory(tsx.graphOverviewDataFor(ctx, true)), false
 	}
-	return compactPlannerControlOverview(compactPlannerOverviewHistory(full)), true
+	return compactPlannerControlOverview(tsx.graphOverviewDataCompact(ctx)), true
 }
 
 func appendCompactPlannerLead(lead string, compact bool) string {

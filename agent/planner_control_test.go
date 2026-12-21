@@ -1,11 +1,15 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestPlannerCompactViewEnvToggle(t *testing.T) {
@@ -567,5 +571,184 @@ func TestCompactPlannerControlOverviewBoundsOpenHypothesesAndCapabilitiesBeyond5
 	// Input slices must not be mutated.
 	if len(openHyps) != total || len(capsHeld) != total {
 		t.Fatal("input slices mutated")
+	}
+}
+
+func seedCompactPlannerOverviewGraph(t *testing.T, s *db.ExplorationStore) {
+	t.Helper()
+
+	addGuardNode(t, s, db.KindGoal, map[string]any{"text": "prove access"}, "open")
+	metGoal := addGuardNode(t, s, db.KindGoal, map[string]any{"text": "completed history"}, "open")
+	if err := s.SetNodeState(metGoal, "met"); err != nil {
+		t.Fatal(err)
+	}
+	addGuardNode(t, s, db.KindHint, map[string]any{"text": "focus on authentication"}, "active")
+
+	// Capabilities, hypotheses, findings and surface facts are seeded before the
+	// finished intents so none of them count as later information gain.
+	addGuardNode(t, s, db.KindFact, map[string]any{
+		"subtype":    db.FactSubtypeCapability,
+		"status":     "held",
+		"holder":     "member_session",
+		"verb":       "read",
+		"object":     "billing.example.test invoice",
+		"evidence":   "billing.example.test/profile returned 200",
+		"confidence": "observed",
+		"verified":   true,
+	}, "confirmed")
+	addGuardNode(t, s, db.KindFact, map[string]any{
+		"subtype":    db.FactSubtypeCapability,
+		"status":     "required",
+		"holder":     "member_session",
+		"verb":       "approve",
+		"object":     "billing.example.test refund",
+		"evidence":   "refund approval is required for the open goal",
+		"confidence": "observed",
+	}, "confirmed")
+	addGuardNode(t, s, db.KindFact, map[string]any{
+		"subtype":    db.FactSubtypeHypothesis,
+		"status":     "open",
+		"hypothesis": "approval flow trusts a client-side role field",
+		"direction":  "approval role tampering",
+	}, "confirmed")
+	addGuardNode(t, s, db.KindFact, map[string]any{
+		"subtype":      db.FactSubtypeHypothesis,
+		"status":       "closed",
+		"hypothesis":   "old route leaks sessions",
+		"direction":    "legacy session leak",
+		"close_reason": "route removed",
+	}, "confirmed")
+	addGuardNode(t, s, db.KindFact, map[string]any{
+		"summary":    "Discovered https://ai.example.test/mcp exposing tools/list and RAG chat",
+		"confidence": "observed",
+	}, "confirmed")
+	incomplete := addGuardNode(t, s, db.KindFact, map[string]any{
+		"summary":    "Login form missing CSRF token",
+		"outcome":    "incomplete",
+		"checkpoint": "verify CSRF bypass with alternate origin",
+		"confidence": "observed",
+	}, "confirmed")
+	addGuardNode(t, s, db.KindFinding, map[string]any{
+		"summary":   "Reflected XSS on /search",
+		"vulnclass": "xss",
+		"status":    "confirmed",
+	}, "confirmed")
+	addGuardNode(t, s, db.KindFinding, map[string]any{
+		"summary": "Noise",
+		"status":  "false_positive",
+	}, "confirmed")
+
+	oldDone := addGuardNode(t, s, db.KindIntent, map[string]any{
+		"summary": "Inspect legacy route on https://legacy.example.test/old",
+	}, "done")
+	if _, err := s.AddDigest(map[string]any{"body": "Older checkpoint folded into digest"}, []int64{incomplete, oldDone}); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 3; i++ {
+		addGuardNode(t, s, db.KindIntent, map[string]any{
+			"summary": "Fuzz login SQLi on https://app.example.test/login",
+		}, "done")
+	}
+	addGuardNode(t, s, db.KindIntent, map[string]any{
+		"summary": "Inspect auth on https://app.example.test/admin",
+	}, "open")
+	addGuardNode(t, s, db.KindIntent, map[string]any{
+		"summary": "Check session on https://app.example.test/session",
+	}, "running")
+	addGuardNode(t, s, db.KindIntent, map[string]any{
+		"summary": "Wait for operator on https://app.example.test/wait",
+	}, "paused")
+}
+
+var compactPlannerHistoryKeys = []string{
+	"recent_facts",
+	"recent_done_intents",
+	"cold_digests",
+	"cold_digests_more",
+	"related_tasks",
+	"planning_continuations",
+}
+
+func TestCompactPlannerGraphOverviewDataCompactMatchesFull(t *testing.T) {
+	s := guardTaskStore(t)
+	seedCompactPlannerOverviewGraph(t, s)
+	ctx := context.Background()
+	tsx := NewToolSet(s, "planner")
+
+	fullRaw := tsx.graphOverviewDataFor(ctx, true)
+	compactRaw := tsx.graphOverviewDataCompact(ctx)
+
+	// Fixture sanity: the full path renders every history field that compact mode drops.
+	for _, key := range compactPlannerHistoryKeys {
+		if key == "cold_digests_more" {
+			continue
+		}
+		if _, ok := fullRaw[key]; !ok {
+			t.Fatalf("full graph overview fixture missing historical key %q", key)
+		}
+	}
+	// Compact fast path must not materialize any discarded field.
+	for _, key := range compactPlannerHistoryKeys {
+		if _, ok := compactRaw[key]; ok {
+			t.Fatalf("compact graph overview materialized discarded key %q", key)
+		}
+	}
+
+	full := compactPlannerControlOverview(fullRaw)
+	compact := compactPlannerControlOverview(compactRaw)
+	if !reflect.DeepEqual(full, compact) {
+		fullJSON, _ := json.MarshalIndent(full, "", "  ")
+		compactJSON, _ := json.MarshalIndent(compact, "", "  ")
+		t.Fatalf("compact fast path differs from compacted full overview\nfull:\n%s\ncompact:\n%s", fullJSON, compactJSON)
+	}
+	for _, key := range compactPlannerHistoryKeys {
+		if _, ok := compact[key]; ok {
+			t.Fatalf("compacted compact overview kept historical key %q", key)
+		}
+	}
+	for _, key := range []string{
+		"goals", "hints", "frontier_ready", "goals_total", "open_goals_total", "goals_order",
+		"open_intents", "running_intents", "paused_intents", "paused_intents_total", "paused_work_instruction",
+		"frontier_open", "done_intents_total", "findings_total", "finding_list", "facts",
+		"stagnation_warning", "unlocked_chains",
+		"capabilities_held", "capabilities_required", "open_hypotheses", "closed_hypotheses",
+	} {
+		if _, ok := compact[key]; !ok {
+			t.Fatalf("compact fast path missing control-state key %q", key)
+		}
+	}
+}
+
+func TestCompactPlannerOverviewDataUsesFastPathWhenEnabled(t *testing.T) {
+	s := guardTaskStore(t)
+	seedCompactPlannerOverviewGraph(t, s)
+	ctx := context.Background()
+	tsx := NewToolSet(s, "planner")
+
+	t.Setenv(PlannerCompactViewEnv, "1")
+	compactGot, compact := plannerOverviewData(ctx, tsx)
+	if !compact {
+		t.Fatal("plannerOverviewData did not report compact mode")
+	}
+	want := compactPlannerControlOverview(tsx.graphOverviewDataFor(ctx, true))
+	if !reflect.DeepEqual(compactGot, want) {
+		t.Fatalf("plannerOverviewData compact output differs from compacted full overview")
+	}
+	for _, key := range compactPlannerHistoryKeys {
+		if _, ok := compactGot[key]; ok {
+			t.Fatalf("compact planner overview kept historical key %q", key)
+		}
+	}
+
+	t.Setenv(PlannerCompactViewEnv, "0")
+	fullGot, compact := plannerOverviewData(ctx, tsx)
+	if compact {
+		t.Fatal("plannerOverviewData reported compact mode while disabled")
+	}
+	for _, key := range []string{"recent_facts", "recent_done_intents", "cold_digests", "related_tasks", "planning_continuations"} {
+		if _, ok := fullGot[key]; !ok {
+			t.Fatalf("full planner overview missing historical key %q", key)
+		}
 	}
 }

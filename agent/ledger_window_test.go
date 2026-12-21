@@ -155,8 +155,12 @@ func TestLedgerViewIsBounded(t *testing.T) {
 		if len(list) != ledgerViewMax || list[0]["id"] != want.newest || ov[key+"_total"] != want.total {
 			t.Errorf("%s shows %d entries, total %v, want %d of %d from node %d", key, len(list), ov[key+"_total"], ledgerViewMax, want.total, want.newest)
 		}
-		if compact := compactPlannerControlOverview(ov); compact[key+"_total"] != want.total {
+		compact := compactPlannerControlOverview(ov)
+		if compact[key+"_total"] != want.total {
 			t.Errorf("the compact view leaves out %s_total", key)
+		}
+		if shown, _ := compact[key].([]map[string]any); compact[key+"_omitted"] != want.total-len(shown) {
+			t.Errorf("the compact view omits %v entries of %s, want %d", compact[key+"_omitted"], key, want.total-len(shown))
 		}
 	}
 	if ov["capabilities_required_total"] != nil {
@@ -174,7 +178,7 @@ func TestLedgerViewIsBounded(t *testing.T) {
 	}
 
 	brief := planner.taskBriefData(t.Context())
-	if len(brief.CapabilitiesHeld) != ledgerViewMax || brief.LedgerTotals["capabilities_held"] != len(held)+1 || len(brief.LedgerTotals) != 1 {
+	if len(brief.CapabilitiesHeld) != taskBriefMaxCapabilities || brief.LedgerTotals["capabilities_held"] != len(held)+1 || len(brief.LedgerTotals) != 1 {
 		t.Errorf("task brief shows %d held capabilities, totals %v", len(brief.CapabilitiesHeld), brief.LedgerTotals)
 	}
 	if text := renderWorkerTaskBrief(brief, env); !strings.Contains(text, fmt.Sprintf(`"ledger_totals":{"capabilities_held":%d}`, len(held)+1)) {
