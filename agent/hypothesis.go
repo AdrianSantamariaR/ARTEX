@@ -147,25 +147,32 @@ func (t *ToolSet) checkClosedHypothesis(it intentItem) error {
 	if t.ts == nil {
 		return nil
 	}
-	nodes, err := t.ts.FactsBySubtype(db.FactSubtypeHypothesis)
-	if err != nil || len(nodes) == 0 {
-		return nil
-	}
 	hypID := pid(it.HypothesisID)
 	intentDir := normalizeDirection(it.Summary)
 	var matched *db.Node
 	var matchedPayload hypothesisPayload
-	for _, n := range nodes {
-		p, ok := isHypothesisNode(n)
-		if !ok || p.Status != "closed" {
-			continue
+	// Enforce an explicit hypothesis_id even when the graph has outgrown any
+	// mixed-fact window: look the node up directly instead of scanning a list.
+	if hypID > 0 {
+		if n, err := t.ts.GetNode(hypID); err == nil && n != nil {
+			if p, ok := isHypothesisNode(n); ok && p.Status == "closed" {
+				matched = n
+				matchedPayload = p
+			}
 		}
-		if hypID > 0 && n.ID == hypID {
-			matched = n
-			matchedPayload = p
-			break
+	}
+	// Fall back to the subtype-filtered hypothesis ledger for direction matches;
+	// ordinary facts (which can number far more than 500) never hide it.
+	if matched == nil && intentDir != "" {
+		nodes, err := t.ts.FactsBySubtype(db.FactSubtypeHypothesis)
+		if err != nil {
+			return nil
 		}
-		if intentDir != "" {
+		for _, n := range nodes {
+			p, ok := isHypothesisNode(n)
+			if !ok || p.Status != "closed" {
+				continue
+			}
 			hDir := normalizeDirection(p.Direction)
 			if hDir == "" {
 				hDir = normalizeDirection(p.Hypothesis)
@@ -185,7 +192,9 @@ func (t *ToolSet) checkClosedHypothesis(it intentItem) error {
 	}
 	matchedPayload.NewEvidence = strings.TrimSpace(it.NewEvidence)
 	matchedPayload.ReopenReason = strings.TrimSpace(it.ReopenReason)
-	_ = t.updateHypothesisNode(matched.ID, matchedPayload, "open")
+	if err := t.updateHypothesisNode(matched.ID, matchedPayload, "open"); err != nil {
+		return fmt.Errorf("reopen hypothesis #%d: %w", matched.ID, err)
+	}
 	return nil
 }
 

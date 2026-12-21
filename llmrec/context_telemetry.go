@@ -1,9 +1,12 @@
 package llmrec
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -44,6 +47,11 @@ type ContextMetrics struct {
 	MessagesOtherBytes     int64
 	ToolResultBytes        int64
 	LastMessageBytes       int64
+	// PrefixHash is the first 16 hex chars of SHA-256 over the canonical
+	// System (trimmed segments joined like joinedSegmentBytes) + NUL +
+	// canonical json.Marshal(Tools). It correlates cacheable prefixes across
+	// calls without storing any prompt or tool content.
+	PrefixHash string
 }
 
 // MeasureContext computes deterministic byte sizes and counts for req without
@@ -67,6 +75,7 @@ type ContextMetrics struct {
 //     of the final message (0 when no messages).
 func MeasureContext(req llm.CompletionRequest) ContextMetrics {
 	var m ContextMetrics
+	m.PrefixHash = contextPrefixHash(req.System, req.DynamicBoundary, req.Tools)
 
 	// 1. System prompt bytes (split at DynamicBoundary when > 0, else single static block).
 	if len(req.System) > 0 {
@@ -138,15 +147,113 @@ func joinedSegmentBytes(segs []string) int64 {
 	return total
 }
 
+// contextPrefixHash hashes the cacheable static request prefix (canonical
+// System[:DynamicBoundary] when DynamicBoundary > 0 else all System, joined
+// like joinedSegmentBytes, then a NUL separator, then canonical tools JSON) and
+// returns the first 16 hex characters. Volatile post-boundary system segments
+// (e.g. nonce-framed lessons) and conversation messages are excluded so sibling
+// sessions sharing the same static prefix produce the same hash.
+func contextPrefixHash(system []string, dynamicBoundary int, tools []llm.ToolSchema) string {
+	staticSystem := system
+	if dynamicBoundary > 0 && dynamicBoundary < len(system) {
+		staticSystem = system[:dynamicBoundary]
+	}
+	h := sha256.New()
+	nonEmpty := 0
+	for _, s := range staticSystem {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if nonEmpty > 0 {
+			h.Write([]byte("\n\n"))
+		}
+		h.Write([]byte(s))
+		nonEmpty++
+	}
+	h.Write([]byte{0})
+	if len(tools) > 0 {
+		if b, err := json.Marshal(tools); err == nil {
+			h.Write(b)
+		}
+	}
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:8])
+}
+
+// intentIDFromSessionID parses the worker intent id from a session id shaped
+// like "exp<explorationID>-worker-i<intentID>". It returns nil for any other
+// session (planner, compactor, chat, malformed, or overflowing ids).
+func intentIDFromSessionID(sid string) *int64 {
+	sid = strings.TrimSpace(sid)
+	if !strings.HasPrefix(sid, "exp") {
+		return nil
+	}
+	const marker = "-worker-i"
+	rest := sid[len("exp"):]
+	i := strings.Index(rest, marker)
+	if i <= 0 {
+		return nil
+	}
+	expPart := rest[:i]
+	intentPart := rest[i+len(marker):]
+	if !allDigits(expPart) || !allDigits(intentPart) {
+		return nil
+	}
+	if _, err := strconv.ParseInt(expPart, 10, 64); err != nil {
+		return nil
+	}
+	n, err := strconv.ParseInt(intentPart, 10, 64)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// contextCallKind classifies a model call for correlation telemetry:
+//   - "compactor" for the background cold-node compactor;
+//   - "summary" for tool-less calls on worker/planner/main/chat sessions
+//     (including raw conv-* chat session IDs where worker is empty, e.g.
+//     Norma's autocompact summarizer);
+//   - "main" for every other call.
+func contextCallKind(worker, sessionID string, tools []llm.ToolSchema) string {
+	worker = strings.TrimSpace(worker)
+	sessionID = strings.TrimSpace(sessionID)
+	switch {
+	case worker == "compactor":
+		return "compactor"
+	case len(tools) == 0 && (worker == "worker" || worker == "planner" || worker == "main" || worker == "chat" || strings.HasPrefix(sessionID, "conv-")):
+		return "summary"
+	default:
+		return "main"
+	}
+}
+
 // recordContext appends one row to llm_context when r.pg is configured.
 // Best-effort: logs and continues on error so telemetry never disrupts calls.
-func (r *Recorder) recordContext(taskID, worker string, m ContextMetrics, usage llm.Usage, status string) {
+func (r *Recorder) recordContext(taskID, worker, sessionID string, intentID *int64, callKind string, m ContextMetrics, usage llm.Usage, status string) {
 	if r.pg == nil {
 		return
 	}
 	err := r.pg.InsertLLMContext(&db.LLMContext{
 		TaskID:                 taskID,
 		Worker:                 worker,
+		SessionID:              sessionID,
+		IntentID:               intentID,
+		CallKind:               callKind,
+		PrefixHash:             m.PrefixHash,
 		Model:                  r.model,
 		Profile:                r.prof,
 		ToolCount:              m.ToolCount,

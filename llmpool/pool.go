@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"iter"
 	"log/slog"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/llmpolicy"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 // Member is one LLM profile in the chain, already built into a provider (wrapped
@@ -84,7 +86,7 @@ func (p *Pool) Head() *Member { return p.members[0] }
 // until the first content event, and such an error still lands in the safe
 // window.
 func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	order := p.order(req)
+	order := p.order(ctx, req)
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var lastErr error
 		for i, m := range order {
@@ -147,7 +149,7 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 // tried without risk of duplicated output. Mirrors Stream's health-tripping and
 // chain-exhaustion behavior.
 func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	order := p.order(req)
+	order := p.order(ctx, req)
 	var total llm.Usage
 	var lastErr error
 	for i, m := range order {
@@ -203,10 +205,15 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 
 // order picks the members to try, in order: skip those in a cooling-off window
 // and those whose context window can't hold this request, then rotate within each
-// equal-priority group so same-priority profiles share the load. Never returns an
-// empty slice — if everything is filtered out, the head of the chain is tried
-// anyway, since stalling the engine is worse than one more failed request.
-func (p *Pool) order(req llm.CompletionRequest) []*Member {
+// equal-priority group so same-priority profiles share the load. Rotations are
+// session-sticky: when a session ID is on the context, the offset is a
+// deterministic hash of that ID so every turn of the session picks the same
+// fallback member (keeping KV prompt cache warm) while distinct sessions still
+// spread across the group. Sessionless calls keep the round-robin counter.
+// Never returns an empty slice — if everything is filtered out, the head of the
+// chain is tried anyway, since stalling the engine is worse than one more failed
+// request.
+func (p *Pool) order(ctx context.Context, req llm.CompletionRequest) []*Member {
 	est := estimateTokens(req)
 	var open []*Member
 	for _, m := range p.members {
@@ -221,7 +228,15 @@ func (p *Pool) order(req llm.CompletionRequest) []*Member {
 	if len(open) == 0 {
 		return p.members[:1] // last resort: probe the head rather than stall
 	}
-	return rotateGroups(open, p.rr.Add(1)-1)
+	var offset uint64
+	if sid := transcript.SessionIDFrom(ctx); sid != "" {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(sid))
+		offset = h.Sum64()
+	} else {
+		offset = p.rr.Add(1) - 1
+	}
+	return rotateGroups(open, offset)
 }
 
 // rotateGroups rotates each run of equal-ranked members by n, so profiles sharing

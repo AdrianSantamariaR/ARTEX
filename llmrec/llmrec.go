@@ -180,6 +180,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		// runtime always supplies the registry id explicitly.
 		taskID = parsedID
 	}
+	intentID := intentIDFromSessionID(session)
+	callKind := contextCallKind(worker, session, req.Tools)
 
 	var ctxMetrics ContextMetrics
 	if collectContext {
@@ -226,7 +228,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			r.recordUsage(ctx, taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
 			// Context size telemetry (on by default) — independent of recordBodies.
 			if collectContext {
-				r.recordContext(taskID, worker, ctxMetrics, usage, status)
+				r.recordContext(taskID, worker, session, intentID, callKind, ctxMetrics, usage, status)
 			}
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
@@ -308,6 +310,8 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if taskID == "" {
 		taskID = parsedID
 	}
+	intentID := intentIDFromSessionID(session)
+	callKind := contextCallKind(worker, session, req.Tools)
 
 	var ctxMetrics ContextMetrics
 	if collectContext {
@@ -332,7 +336,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	}
 	r.recordUsage(ctx, taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
 	if collectContext {
-		r.recordContext(taskID, worker, ctxMetrics, usage, status)
+		r.recordContext(taskID, worker, session, intentID, callKind, ctxMetrics, usage, status)
 	}
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)

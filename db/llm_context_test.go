@@ -98,9 +98,11 @@ func TestLLMContextMigration0009AndSummaryAggregation(t *testing.T) {
 	defer d.Close()
 
 	// 3. Seed deterministic rows across two workers and two tasks.
+	intent7 := int64(7)
 	seed := []LLMContext{
 		{
 			TaskID: "t-heavy", Worker: "worker", Model: "claude-sonnet", Profile: "main",
+			SessionID: "exp9-worker-i7", IntentID: &intent7, CallKind: "main", PrefixHash: "0123456789abcdef",
 			ToolCount: 15, MessageCount: 4,
 			SystemStaticBytes: 400, SystemDynamicBytes: 100, ToolsBytes: 200,
 			MessagesUserBytes: 200, MessagesAssistantBytes: 100, ToolResultBytes: 150,
@@ -128,6 +130,31 @@ func TestLLMContextMigration0009AndSummaryAggregation(t *testing.T) {
 		if err := d.InsertLLMContext(&seed[i]); err != nil {
 			t.Fatalf("InsertLLMContext[%d]: %v", i, err)
 		}
+	}
+
+	// Correlation columns persist; rows without them get the column defaults.
+	var gotSession, gotCallKind, gotPrefix string
+	var gotIntent *int64
+	if err := d.QueryRow(`
+SELECT session_id, intent_id, call_kind, prefix_hash
+FROM llm_context WHERE task_id='t-heavy' ORDER BY id LIMIT 1`).
+		Scan(&gotSession, &gotIntent, &gotCallKind, &gotPrefix); err != nil {
+		t.Fatalf("query correlation columns: %v", err)
+	}
+	if gotSession != "exp9-worker-i7" || gotIntent == nil || *gotIntent != 7 ||
+		gotCallKind != "main" || gotPrefix != "0123456789abcdef" {
+		t.Fatalf("correlation columns = (%q,%v,%q,%q), want (exp9-worker-i7,7,main,0123456789abcdef)",
+			gotSession, gotIntent, gotCallKind, gotPrefix)
+	}
+	if err := d.QueryRow(`
+SELECT session_id, intent_id, call_kind, prefix_hash
+FROM llm_context WHERE task_id='t-light' ORDER BY id LIMIT 1`).
+		Scan(&gotSession, &gotIntent, &gotCallKind, &gotPrefix); err != nil {
+		t.Fatalf("query default correlation columns: %v", err)
+	}
+	if gotSession != "" || gotIntent != nil || gotCallKind != "" || gotPrefix != "" {
+		t.Fatalf("default correlation columns = (%q,%v,%q,%q), want empty/nil",
+			gotSession, gotIntent, gotCallKind, gotPrefix)
 	}
 
 	summary, err := d.LLMContextSummary(LLMContextQuery{Days: 7, TopTasks: 10})
