@@ -28,6 +28,7 @@ func TestLLMContextSummaryEndpointAuthAndAggregation(t *testing.T) {
 
 	if err := s.m.PG().InsertLLMContext(&db.LLMContext{
 		TaskID: taskID, Worker: "worker", Model: "test-model", Profile: "p1",
+		CallKind: "main", PrefixHash: "abcd1234abcd1234",
 		ToolCount: 8, MessageCount: 5,
 		SystemStaticBytes: 250, ToolsBytes: 250,
 		MessagesUserBytes: 400, MessagesAssistantBytes: 100, ToolResultBytes: 300,
@@ -43,14 +44,15 @@ func TestLLMContextSummaryEndpointAuthAndAggregation(t *testing.T) {
 		t.Fatalf("GET /api/llm/context/summary status=%d body=%s", w.Code, w.Body.String())
 	}
 	var resp struct {
-		Enabled       bool                     `json:"enabled"`
-		ByWorkerModel []db.LLMContextGroupStat `json:"by_worker_model"`
-		TopTasks      []db.LLMContextTaskStat  `json:"top_tasks"`
+		Enabled              bool                       `json:"enabled"`
+		ByWorkerModel        []db.LLMContextGroupStat   `json:"by_worker_model"`
+		ByWorkerProfileModel []db.LLMContextProfileStat `json:"by_worker_profile_model"`
+		TopTasks             []db.LLMContextTaskStat    `json:"top_tasks"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if !resp.Enabled || len(resp.ByWorkerModel) != 1 || len(resp.TopTasks) != 1 {
+	if !resp.Enabled || len(resp.ByWorkerModel) != 1 || len(resp.ByWorkerProfileModel) != 1 || len(resp.TopTasks) != 1 {
 		t.Fatalf("unexpected summary response: %+v", resp)
 	}
 	g := resp.ByWorkerModel[0]
@@ -58,5 +60,12 @@ func TestLLMContextSummaryEndpointAuthAndAggregation(t *testing.T) {
 		g.CacheReadRatio < 0.699 || g.CacheReadRatio > 0.701 ||
 		g.Shares.SystemStatic < 0.249 || g.Shares.Tools < 0.249 || g.Shares.MessagesUser < 0.399 {
 		t.Fatalf("unexpected group stat: %+v", g)
+	}
+	p := resp.ByWorkerProfileModel[0]
+	if p.Worker != "worker" || p.Profile != "p1" || p.Model != "test-model" || p.CallKind != "main" ||
+		p.Calls != 1 || p.InputTokensTotal != 1000 || p.UncachedInputTotal != 300 ||
+		p.CacheReadRatio < 0.699 || p.CacheReadRatio > 0.701 ||
+		p.Turn1Calls != 0 || p.UniquePrefixes != 1 {
+		t.Fatalf("unexpected profile stat: %+v", p)
 	}
 }

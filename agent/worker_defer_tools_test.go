@@ -369,3 +369,17 @@ func TestDeferRareWorkerToolsEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestDeferRareWorkerToolsAntiPollDirectVsWrappedParity(t *testing.T) {
+	for _, name := range rareWorkerToolNames {
+		direct := classifyPollCall(name, `{"query":"same"}`)
+		wrappedInput := fmt.Sprintf(`{"tool_name":%q,"params":{"query":"same"}}`, name)
+		wrapped := classifyPollCall(actool.ExecuteExtraToolName, wrappedInput)
+		if !direct.reset {
+			t.Errorf("direct classifyPollCall(%q) = %+v, want reset=true", name, direct)
+		}
+		if direct != wrapped {
+			t.Errorf("anti-poll mismatch for %q: direct=%+v wrapped=%+v", name, direct, wrapped)
+		}
+	}
+}

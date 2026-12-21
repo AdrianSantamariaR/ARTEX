@@ -254,6 +254,13 @@ func TestLLMContextSummaryProfileAndCallKindBreakdown(t *testing.T) {
 			ToolCount: 8, MessageCount: 4, LastMessageBytes: 600,
 			InputTokens: 800, OutputTokens: 80, CacheRead: 400, CacheWrite: 0, Status: "ok",
 		},
+		// Zero-message row must not be counted as a turn-1 startup call.
+		{
+			TaskID: "t-prof", Worker: "worker", Profile: "legacy", Model: "deepseek-v4.1-flash",
+			CallKind: "", PrefixHash: "eeee000000000005",
+			ToolCount: 8, MessageCount: 0, LastMessageBytes: 0,
+			InputTokens: 200, OutputTokens: 0, CacheRead: 0, CacheWrite: 0, Status: "error",
+		},
 	}
 	for i := range seed {
 		if err := d.InsertLLMContext(&seed[i]); err != nil {
@@ -311,18 +318,18 @@ func TestLLMContextSummaryProfileAndCallKindBreakdown(t *testing.T) {
 	os := byKey[opencodeSummaryKey]
 	if os.Calls != 1 || os.InputTokensTotal != 500 || os.OutputTokensTotal != 50 ||
 		os.CacheReadTotal != 0 || os.CacheWriteTotal != 200 || os.UncachedInputTotal != 500 ||
-		os.Turn1Calls != 1 || os.UniquePrefixes != 1 {
+		os.Turn1Calls != 0 || os.UniquePrefixes != 1 {
 		t.Fatalf("opencode/summary stat = %+v", os)
 	}
 	near("opencode/summary CacheReadRatio", os.CacheReadRatio, 0.0)
 	near("opencode/summary Turn1CacheReadRatio", os.Turn1CacheReadRatio, 0.0)
 
 	lg := byKey[legacyMainKey]
-	if lg.Calls != 1 || lg.InputTokensTotal != 800 || lg.CacheReadTotal != 400 ||
-		lg.UncachedInputTotal != 400 || lg.Turn1Calls != 0 || lg.UniquePrefixes != 1 {
+	if lg.Calls != 2 || lg.InputTokensTotal != 1000 || lg.CacheReadTotal != 400 ||
+		lg.UncachedInputTotal != 600 || lg.Turn1Calls != 0 || lg.UniquePrefixes != 1 {
 		t.Fatalf("legacy/main fallback stat = %+v", lg)
 	}
-	near("legacy/main CacheReadRatio", lg.CacheReadRatio, 0.5)
+	near("legacy/main CacheReadRatio", lg.CacheReadRatio, 0.4)
 
 	// Backwards compatibility: ByWorkerModel and TopTasks still aggregate across
 	// profile and call_kind as before.
@@ -330,11 +337,11 @@ func TestLLMContextSummaryProfileAndCallKindBreakdown(t *testing.T) {
 		t.Fatalf("ByWorkerModel = %+v, want 1 group", summary.ByWorkerModel)
 	}
 	wm := summary.ByWorkerModel[0]
-	if wm.Worker != "worker" || wm.Model != "deepseek-v4.1-flash" || wm.Calls != 6 ||
-		wm.InputTokensTotal != 6300 {
+	if wm.Worker != "worker" || wm.Model != "deepseek-v4.1-flash" || wm.Calls != 7 ||
+		wm.InputTokensTotal != 6500 {
 		t.Fatalf("ByWorkerModel group = %+v", wm)
 	}
-	if len(summary.TopTasks) != 1 || summary.TopTasks[0].TaskID != "t-prof" || summary.TopTasks[0].Calls != 6 {
+	if len(summary.TopTasks) != 1 || summary.TopTasks[0].TaskID != "t-prof" || summary.TopTasks[0].Calls != 7 {
 		t.Fatalf("TopTasks = %+v", summary.TopTasks)
 	}
 

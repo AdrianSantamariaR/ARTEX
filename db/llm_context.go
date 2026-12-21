@@ -151,6 +151,9 @@ type LLMContextProfileStat struct {
 	CacheWriteTotal     int64   `json:"cache_write_total"`
 	UncachedInputTotal  int64   `json:"uncached_input_total"`
 	CacheReadRatio      float64 `json:"cache_read_ratio"`
+	// Turn1Calls / Turn1CacheReadRatio measure main-loop startup calls only
+	// (call_kind = 'main' and message_count BETWEEN 1 AND 2, covering both raw
+	// single-message prompts and Norma's prepended <system-reminder> message).
 	Turn1Calls          int64   `json:"turn1_calls"`
 	Turn1CacheReadRatio float64 `json:"turn1_cache_read_ratio"`
 	AvgToolCount        float64 `json:"avg_tool_count"`
@@ -320,9 +323,9 @@ SELECT COALESCE(NULLIF(worker,''),'(unknown)')   AS w,
        COALESCE(SUM(cache_write), 0),
        COALESCE(SUM(GREATEST(input_tokens - cache_read, 0)), 0),
        COALESCE(SUM(cache_read)::double precision / NULLIF(SUM(input_tokens)::double precision, 0), 0),
-       COUNT(*) FILTER (WHERE message_count <= 2),
-       COALESCE(SUM(cache_read) FILTER (WHERE message_count <= 2)::double precision
-                / NULLIF(SUM(input_tokens) FILTER (WHERE message_count <= 2)::double precision, 0), 0),
+       COUNT(*) FILTER (WHERE COALESCE(NULLIF(call_kind,''),'main') = 'main' AND message_count BETWEEN 1 AND 2),
+       COALESCE(SUM(cache_read) FILTER (WHERE COALESCE(NULLIF(call_kind,''),'main') = 'main' AND message_count BETWEEN 1 AND 2)::double precision
+                / NULLIF(SUM(input_tokens) FILTER (WHERE COALESCE(NULLIF(call_kind,''),'main') = 'main' AND message_count BETWEEN 1 AND 2)::double precision, 0), 0),
        COALESCE(AVG(tool_count)::double precision, 0),
        COALESCE(AVG(message_count)::double precision, 0),
        COALESCE(AVG(last_message_bytes)::double precision, 0),
