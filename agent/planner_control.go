@@ -310,9 +310,9 @@ func compactPlannerControlOverview(full map[string]any) map[string]any {
 	return out
 }
 
-// compactPlanningFocusOverview keeps the control-state goal counts from
-// planningFocusOverview but skips the planning_continuations query, whose list
-// is discarded by the compact planner view.
+// compactPlanningFocusOverview keeps the control-state goal counts and
+// continuation error flag from planningFocusOverview while discarding the
+// planning_continuations list itself in compact planner mode.
 func (t *ToolSet) compactPlanningFocusOverview(ctx context.Context, out map[string]any) {
 	total, open, err := t.ts.PlanningGoalCounts(ctx)
 	if err != nil {
@@ -321,6 +321,9 @@ func (t *ToolSet) compactPlanningFocusOverview(ctx context.Context, out map[stri
 		out["goals_total"] = total
 		out["open_goals_total"] = open
 		out["goals_order"] = "open goals first; if open_goals_total exceeds visible open entries, use list_goals with state=open and pagination"
+	}
+	if _, err := t.planningContinuations(ctx, 0, 1, ""); err != nil {
+		out["planning_continuations_error"] = "Continuation candidates unavailable; a missing view is not completion."
 	}
 }
 

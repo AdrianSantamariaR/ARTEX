@@ -126,21 +126,13 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 		return brief
 	}
 
-	if goals, err := t.ts.ListByKind(db.KindGoal, 50); err == nil {
-		omitted := 0
+	if goals, totalGoals, err := t.ts.NodesPage(db.NodeFilter{Kinds: []string{db.KindGoal}, States: []string{"open", "abandoned"}}, 1, taskBriefMaxGoals); err == nil {
 		for _, g := range goals {
-			if g.State == "met" {
-				continue
-			}
 			var p map[string]any
 			_ = json.Unmarshal(g.Payload, &p)
 			txt, _ := p["text"].(string)
 			txt = strings.TrimSpace(txt)
 			if txt == "" {
-				continue
-			}
-			if len(brief.ActiveGoals) >= taskBriefMaxGoals {
-				omitted++
 				continue
 			}
 			brief.ActiveGoals = append(brief.ActiveGoals, map[string]any{
@@ -149,33 +141,29 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 				"summary": taskBriefTruncateRunes(txt, taskBriefMaxFieldRunes),
 			})
 		}
-		brief.OmittedGoals = omitted
+		if totalGoals > len(goals) {
+			brief.OmittedGoals = totalGoals - len(goals)
+		}
 	}
 
-	if intents, err := t.ts.ListByKind(db.KindIntent, 100); err == nil {
-		omitted := 0
+	if intents, totalIntents, err := t.ts.NodesPage(db.NodeFilter{Kinds: []string{db.KindIntent}, States: []string{"open", "running", "paused"}}, 1, taskBriefMaxIntents); err == nil {
 		for _, in := range intents {
-			if in.State != "open" && in.State != "running" && in.State != "paused" {
-				continue
-			}
 			var p map[string]any
 			_ = json.Unmarshal(in.Payload, &p)
 			summ, _ := p["summary"].(string)
-			if len(brief.OpenAndRunningIntents) >= taskBriefMaxIntents {
-				omitted++
-				continue
-			}
 			entry := map[string]any{
 				"id":      in.ID,
 				"state":   in.State,
 				"summary": taskBriefTruncateRunes(strings.TrimSpace(summ), taskBriefMaxFieldRunes),
 			}
 			if in.Owner != "" {
-				entry["holder"] = in.Owner
+				entry["holder"] = taskBriefTruncateRunes(in.Owner, taskBriefMaxFieldRunes)
 			}
 			brief.OpenAndRunningIntents = append(brief.OpenAndRunningIntents, entry)
 		}
-		brief.OmittedIntents = omitted
+		if totalIntents > len(intents) {
+			brief.OmittedIntents = totalIntents - len(intents)
+		}
 	}
 
 	put := func(key string, dst *[]map[string]any, list []map[string]any, limit int, fields ...string) {

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"os"
 	"reflect"
@@ -275,16 +276,41 @@ var (
 	cacheAwareBlankRe    = regexp.MustCompile(`\n{2,}`)
 )
 
-// formatCacheAwareSummary mirrors Norma's formatCompactSummary: strip the
-// <analysis> scratchpad, unwrap <summary> into a "Summary:" header, collapse
-// blank-line runs, and trim.
-func formatCacheAwareSummary(raw string) string {
+// formatCacheAwareSummary mirrors Norma's formatCompactSummary while rejecting
+// empty or truncated outputs:
+//   - unclosed <analysis> or <summary> tags (truncated mid-generation) return ok=false;
+//   - empty/whitespace <summary></summary> returns ok=false instead of bare "Summary:";
+//   - empty text after stripping <analysis> returns ok=false.
+func formatCacheAwareSummary(raw string) (string, bool) {
+	if strings.Contains(raw, "<analysis>") && !strings.Contains(raw, "</analysis>") {
+		return "", false
+	}
+	if strings.Contains(raw, "<summary>") && !strings.Contains(raw, "</summary>") {
+		return "", false
+	}
 	s := cacheAwareAnalysisRe.ReplaceAllString(raw, "")
 	if m := cacheAwareSummaryRe.FindStringSubmatch(s); m != nil {
-		s = "Summary:\n" + strings.TrimSpace(m[1])
+		body := strings.TrimSpace(m[1])
+		if body == "" {
+			return "", false
+		}
+		s = "Summary:\n" + body
 	}
 	s = cacheAwareBlankRe.ReplaceAllString(s, "\n\n")
-	return strings.TrimSpace(s)
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func isTruncatedSummaryStopReason(sr string) bool {
+	switch strings.ToLower(strings.TrimSpace(sr)) {
+	case "max_tokens", "length", "model_context_window_exceeded":
+		return true
+	default:
+		return false
+	}
 }
 
 func messageHasToolUse(m llm.Message) bool {
@@ -300,31 +326,51 @@ func messagesEqual(a, b llm.Message) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+func summaryMaxOutputTokens(cfg compaction.Config) int {
+	maxOut := 20000
+	if cfg.MaxOutputTokens > 0 && cfg.MaxOutputTokens < maxOut {
+		maxOut = cfg.MaxOutputTokens
+	}
+	return maxOut
+}
+
 // newCacheSafeSummarizer builds a compaction.Summarizer that forks the summary
 // request onto the live session's cached prefix. Any failure (provider error,
-// overflow, empty summary, or tool_use output) falls back to Norma's
-// ProviderSummarizer so compaction still succeeds.
+// overflow, output-limit truncation, empty/malformed summary, or tool_use
+// output) falls back to Norma's ProviderSummarizer (which disables thinking and
+// handles PTL truncation). If even the fallback returns an empty summary, an
+// error is returned so Norma never replaces history with a blank boundary.
 func newCacheSafeSummarizer(rawProv llm.Provider, snapProv *prefixSnapshotProvider, cfg compaction.Config, nonStreaming bool) compaction.Summarizer {
 	fallback := compaction.ProviderSummarizer(rawProv, cfg.MaxOutputTokens, nonStreaming)
-	maxOut := min(20000, max(cfg.MaxOutputTokens, 8000))
+	maxOut := summaryMaxOutputTokens(cfg)
+	runFallback := func(ctx context.Context, msgs []llm.Message) (string, error) {
+		sum, err := fallback(llmrec.WithCallKind(ctx, "summary"), msgs)
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(sum) == "" {
+			return "", errors.New("compaction fallback returned empty summary")
+		}
+		return sum, nil
+	}
 	return func(ctx context.Context, msgs []llm.Message) (string, error) {
 		snap, ok := snapProv.snapshot()
 		if !ok {
-			return fallback(llmrec.WithCallKind(ctx, "summary"), msgs)
+			return runFallback(ctx, msgs)
 		}
-		text, toolUse, err := runCacheSafeSummary(ctx, rawProv, snap, msgs, maxOut, nonStreaming)
-		if err != nil || toolUse {
-			return fallback(llmrec.WithCallKind(ctx, "summary"), msgs)
+		text, stopReason, toolUse, err := runCacheSafeSummary(ctx, rawProv, snap, msgs, maxOut, nonStreaming)
+		if err != nil || toolUse || isTruncatedSummaryStopReason(stopReason) {
+			return runFallback(ctx, msgs)
 		}
-		formatted := formatCacheAwareSummary(text)
-		if formatted == "" {
-			return fallback(llmrec.WithCallKind(ctx, "summary"), msgs)
+		formatted, valid := formatCacheAwareSummary(text)
+		if !valid {
+			return runFallback(ctx, msgs)
 		}
 		return formatted, nil
 	}
 }
 
-func runCacheSafeSummary(ctx context.Context, p llm.Provider, snap prefixSnapshot, msgs []llm.Message, maxOut int, nonStreaming bool) (string, bool, error) {
+func runCacheSafeSummary(ctx context.Context, p llm.Provider, snap prefixSnapshot, msgs []llm.Message, maxOut int, nonStreaming bool) (string, string, bool, error) {
 	paired := llm.PairToolBlocks(msgs)
 	reqMsgs := make([]llm.Message, 0, len(paired)+2)
 	if snap.Reminder != nil && (len(paired) == 0 || !messagesEqual(paired[0], *snap.Reminder)) {
@@ -334,6 +380,11 @@ func runCacheSafeSummary(ctx context.Context, p llm.Provider, snap prefixSnapsho
 		reqMsgs = append(reqMsgs, cloneMessage(m))
 	}
 	reqMsgs = append(reqMsgs, llm.UserText(cacheSafeSummaryPrompt))
+	// Thinking is deliberately left empty here (inheriting the live provider's
+	// thinking configuration) so reasoning models match the exact cached KV
+	// prefix. If reasoning exhausts MaxTokens or produces an incomplete tag,
+	// newCacheSafeSummarizer rejects the truncated response and falls back to
+	// Norma's ProviderSummarizer (which explicitly sets Thinking: "disabled").
 	req := llm.CompletionRequest{
 		System:          cloneStringSlice(snap.System),
 		DynamicBoundary: snap.DynamicBoundary,
@@ -343,27 +394,27 @@ func runCacheSafeSummary(ctx context.Context, p llm.Provider, snap prefixSnapsho
 	}
 	callCtx := llmrec.WithCallKind(ctx, "summary")
 	if nonStreaming {
-		msg, _, _, err := p.Complete(callCtx, req)
+		msg, sr, _, err := p.Complete(callCtx, req)
 		if err != nil {
-			return "", false, err
+			return "", sr, false, err
 		}
 		if messageHasToolUse(msg) {
-			return "", true, nil
+			return "", sr, true, nil
 		}
-		return msg.Text(), false, nil
+		return msg.Text(), sr, false, nil
 	}
 	acc := llm.NewAccumulator()
 	for ev, err := range p.Stream(callCtx, req) {
 		if err != nil {
-			return "", false, err
+			return "", acc.StopReason, false, err
 		}
 		acc.Add(ev)
 	}
 	msg := acc.Message()
 	if messageHasToolUse(msg) {
-		return "", true, nil
+		return "", acc.StopReason, true, nil
 	}
-	return msg.Text(), false, nil
+	return msg.Text(), acc.StopReason, false, nil
 }
 
 // --- micro-compaction hysteresis ---
@@ -470,31 +521,12 @@ func (c *cacheAwareCompactor) Pre(ctx context.Context, msgs []llm.Message, lastI
 		return msgs
 	}
 
-	if tok < autoThreshold && !c.predictiveOver(tok) {
-		if c.nextMicroTok > 0 && tok < c.nextMicroTok {
-			// Hysteresis: skip micro-compaction this turn so the cleared prefix
-			// stays cacheable across several turns.
-			return msgs
-		}
-		beforeEst := compaction.EstimateTokens(llm.MessagesForAPI(msgs)) * 4 / 3
-		out := c.inner.Pre(ctx, msgs, lastInputTokens)
-		afterBoundaries := countBoundaries(out)
-		if afterBoundaries > beforeBoundaries {
-			c.nextMicroTok = 0
-			c.boundaryCount = afterBoundaries
-			return out
-		}
-		afterEst := compaction.EstimateTokens(llm.MessagesForAPI(out)) * 4 / 3
-		// Preserve provider-reported System+Tools overhead when lastInputTokens
-		// was supplied: subtract only the message tokens actually cleared so a
-		// partial clear cannot immediately re-trigger on the next turn.
-		saved := max(0, beforeEst-afterEst)
-		effectiveAfter := max(afterEst, tok-saved)
-		c.nextMicroTok = max(microThreshold+1, effectiveAfter+c.hysteresisStep())
-		return out
+	if tok < autoThreshold && !c.predictiveOver(tok) && c.nextMicroTok > 0 && tok < c.nextMicroTok {
+		// Hysteresis: skip micro-compaction this turn so the cleared prefix
+		// stays cacheable across several turns.
+		return msgs
 	}
 
-	// At/above the auto threshold (or predictively over): always let inner run.
 	beforeEst := compaction.EstimateTokens(llm.MessagesForAPI(msgs)) * 4 / 3
 	out := c.inner.Pre(ctx, msgs, lastInputTokens)
 	afterBoundaries := countBoundaries(out)
@@ -504,6 +536,9 @@ func (c *cacheAwareCompactor) Pre(ctx context.Context, msgs []llm.Message, lastI
 		return out
 	}
 	afterEst := compaction.EstimateTokens(llm.MessagesForAPI(out)) * 4 / 3
+	// Preserve provider-reported System+Tools overhead when lastInputTokens
+	// was supplied: subtract only the message tokens actually cleared so a
+	// partial clear cannot immediately re-trigger on the next turn.
 	saved := max(0, beforeEst-afterEst)
 	effectiveAfter := max(afterEst, tok-saved)
 	c.nextMicroTok = max(microThreshold+1, effectiveAfter+c.hysteresisStep())

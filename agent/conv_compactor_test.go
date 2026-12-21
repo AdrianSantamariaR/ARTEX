@@ -462,9 +462,9 @@ func TestCacheAwareSummaryRequestPairsToolsAndDedupesReminder(t *testing.T) {
 			llm.ToolResultText("orphan-result", "orphan", false),
 		}},
 	}
-	got, toolUse, err := runCacheSafeSummary(context.Background(), prov, snap, msgs, 8000, false)
-	if err != nil || toolUse {
-		t.Fatalf("runCacheSafeSummary = (%q, toolUse=%v, err=%v)", got, toolUse, err)
+	got, stopReason, toolUse, err := runCacheSafeSummary(context.Background(), prov, snap, msgs, 8000, false)
+	if err != nil || toolUse || isTruncatedSummaryStopReason(stopReason) {
+		t.Fatalf("runCacheSafeSummary = (%q, stopReason=%q, toolUse=%v, err=%v)", got, stopReason, toolUse, err)
 	}
 	if got != "<summary>paired</summary>" {
 		t.Fatalf("raw summary text = %q", got)
@@ -788,4 +788,134 @@ func TestCacheAwareSummaryDoesNotInterfereWithSettlementGuard(t *testing.T) {
 			t.Fatal("fork request unexpectedly carried no tools")
 		}
 	})
+}
+
+func TestSummaryMaxOutputTokensRespectsSmallCaps(t *testing.T) {
+	cases := []struct {
+		in   int
+		want int
+	}{
+		{0, 20000},
+		{4096, 4096},
+		{8000, 8000},
+		{12000, 12000},
+		{20000, 20000},
+		{32000, 20000},
+	}
+	for _, tc := range cases {
+		if got := summaryMaxOutputTokens(compaction.Config{MaxOutputTokens: tc.in}); got != tc.want {
+			t.Errorf("summaryMaxOutputTokens(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFormatCacheAwareSummaryRejectsEmptyAndTruncated(t *testing.T) {
+	bad := []string{
+		"",
+		"   \n\t ",
+		"<summary></summary>",
+		"<summary>   \n  </summary>",
+		"<analysis>scratchpad only</analysis>",
+		"<analysis>unclosed scratchpad",
+		"<analysis>ok</analysis><summary>unclosed summary",
+	}
+	for _, raw := range bad {
+		if got, ok := formatCacheAwareSummary(raw); ok || got != "" {
+			t.Errorf("formatCacheAwareSummary(%q) = (%q, %v), want (\"\", false)", raw, got, ok)
+		}
+	}
+	got, ok := formatCacheAwareSummary("<analysis>notes</analysis>\n<summary>  valid body  </summary>")
+	if !ok || got != "Summary:\nvalid body" {
+		t.Fatalf("formatCacheAwareSummary(valid) = (%q, %v), want (\"Summary:\\nvalid body\", true)", got, ok)
+	}
+}
+
+func TestCacheSafeSummarizerRejectsMaxTokensTruncationAndEmptyFallback(t *testing.T) {
+	for _, nonStreaming := range []bool{false, true} {
+		name := "stream"
+		if nonStreaming {
+			name = "complete"
+		}
+		t.Run(name+"/truncated_fork_falls_back", func(t *testing.T) {
+			var n atomic.Int32
+			prov := &stopReasonProvider{
+				fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+					return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("live")}}, "end_turn", nil
+				},
+			}
+			// Custom provider returning max_tokens on fork, then valid summary on fallback.
+			custom := &stopReasonProvider{
+				fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+					idx := n.Add(1)
+					if idx == 1 {
+						return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("<analysis>cut off")}}, "max_tokens", nil
+					}
+					return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("<summary>recovered fallback</summary>")}}, "end_turn", nil
+				},
+			}
+			snapProv := &prefixSnapshotProvider{inner: prov}
+			for range snapProv.Stream(context.Background(), llm.CompletionRequest{
+				System: []string{"SYS"}, Tools: []llm.ToolSchema{{Name: "Bash"}}, Messages: []llm.Message{llm.UserText("hi")},
+			}) {
+			}
+			sum := newCacheSafeSummarizer(custom, snapProv, compaction.Config{MaxOutputTokens: 4096}, nonStreaming)
+			got, err := sum(context.Background(), convPlainConversation(4))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(got, "recovered fallback") {
+				t.Fatalf("summary = %q, want recovered fallback", got)
+			}
+			if n.Load() != 2 {
+				t.Fatalf("calls = %d, want 2 (truncated fork + fallback)", n.Load())
+			}
+		})
+
+		t.Run(name+"/empty_fallback_returns_error", func(t *testing.T) {
+			prov := &stopReasonProvider{
+				fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+					return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("live")}}, "end_turn", nil
+				},
+			}
+			snapProv := &prefixSnapshotProvider{inner: prov}
+			for range snapProv.Stream(context.Background(), llm.CompletionRequest{
+				System: []string{"SYS"}, Tools: []llm.ToolSchema{{Name: "Bash"}}, Messages: []llm.Message{llm.UserText("hi")},
+			}) {
+			}
+			empty := &stopReasonProvider{
+				fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+					return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("   ")}}, "end_turn", nil
+				},
+			}
+			sum := newCacheSafeSummarizer(empty, snapProv, compaction.Config{MaxOutputTokens: 4096}, nonStreaming)
+			if got, err := sum(context.Background(), convPlainConversation(4)); err == nil || got != "" {
+				t.Fatalf("empty fallback = (%q, %v), want error", got, err)
+			}
+		})
+	}
+}
+
+type stopReasonProvider struct {
+	fn func(req llm.CompletionRequest) (llm.Message, string, error)
+}
+
+func (p *stopReasonProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	msg, sr, err := p.fn(req)
+	return msg, sr, llm.Usage{InputTokens: 10, OutputTokens: 5}, err
+}
+
+func (p *stopReasonProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	msg, sr, err := p.fn(req)
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if err != nil {
+			yield(llm.StreamEvent{}, err)
+			return
+		}
+		if txt := msg.Text(); txt != "" {
+			if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: txt}, nil) {
+				return
+			}
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: sr}, nil)
+	}
 }

@@ -624,29 +624,21 @@ func (t *ToolSet) graphOverviewDataWithOptions(ctx context.Context, planning, co
 			factFrom[e.To] = e.From
 		}
 	}
-	var hidden func(int64) bool
-	if compact {
-		// Compact mode never renders cold_digests or recent_facts, and includes
-		// all recent finished intents in stagnation detection. Skip the unbounded
-		// cold-graph load and digest-coverage lookup entirely.
-		hidden = func(int64) bool { return false }
-	} else {
-		// cold-digest §6: members folded into an active digest are shown via cold_digests
-		// (below), not the flat recent_* lists. `covered` maps member id → its digest id.
-		// §6 render-time revival check: a covered member that has become hot again (a new
-		// intent derived from it) must reappear this round — so `hidden` folds a member out
-		// only when it is covered AND still cold.
-		covered, _ := t.ts.CoveredMembers()
-		// Render-time hot set (ancestor of a live intent / fact under a live intent).
-		// §6 revival check: a covered member that revived (now hot) must NOT stay folded
-		// — hidden() only folds a member out when it is covered AND still cold. Computed
-		// every round (cheap for real graph sizes); nil map degrades safely.
-		var hotAtRender map[int64]bool
+	// cold-digest §6: members folded into an active digest are shown via cold_digests
+	// (below), not the flat recent_* lists. `covered` maps member id → its digest id.
+	// §6 render-time revival check: a covered member that has become hot again (a new
+	// intent derived from it) must reappear this round — so `hidden` folds a member out
+	// only when it is covered AND still cold. Keep the same visibility predicate in
+	// compact mode so recentDone fed into detectInfoGainStagnationWithOptions matches
+	// full mode identically.
+	covered, _ := t.ts.CoveredMembers()
+	var hotAtRender map[int64]bool
+	if len(covered) > 0 {
 		if cg, _, err := loadColdGraph(t.ts); err == nil {
 			hotAtRender = cg.hotSet()
 		}
-		hidden = func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
 	}
+	hidden := func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
 	const openIntentsCap = 30
 	fr, frErr := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC: top N by priority; real total is in frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
