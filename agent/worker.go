@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -254,6 +255,14 @@ type settlementGuardProvider struct {
 	settling  *atomic.Bool
 	prompts   []string
 	seenModel atomic.Bool // true once at least one model turn has been dispatched in this run
+
+	// baseline counts the settlement-prompt user turns already present in this
+	// run's first live request (a resumed transcript). A later request carrying
+	// more of them proves Norma appended the prompt during this run, which arms
+	// settling even when no live turn ever completed cleanly (seenModel false).
+	baselineMu  sync.Mutex
+	baselineSet bool
+	baseline    int
 }
 
 func wrapSettlementGuardProvider(inner llm.Provider, settling *atomic.Bool, settle *harness.Settlement) llm.Provider {
@@ -272,10 +281,12 @@ func wrapSettlementGuardProvider(inner llm.Provider, settling *atomic.Bool, sett
 }
 
 // observe arms settling when the trailing contiguous user-message run carries
-// one of this run's settlement prompts. Only live (non-summary, tool-carrying)
-// calls after at least one completed live turn in this run can arm settling,
-// so resumed transcripts (including a Turn-1 overflow + reactive-compaction
-// retry) never false-trigger even if a custom wrap-up prompt equals "Continue.".
+// one of this run's settlement prompts AND that prompt was appended during this
+// run. "Appended during this run" means either a live turn already completed
+// (seenModel) or the request holds more settlement-prompt user turns than this
+// run's first live request did. The first live request itself never arms, so
+// resumed transcripts (including a Turn-1 overflow + reactive-compaction retry)
+// never false-trigger even if a custom wrap-up prompt equals "Continue.".
 // Scanning the whole trailing contiguous RoleUser run ensures a trailing
 // todo/NOA reminder never masks the settlement prompt, and noaadapter.StripRefTag
 // normalizes NOA's trailing <noa-ref .../> tags so settlement enforcement works
@@ -284,33 +295,79 @@ func (p *settlementGuardProvider) observe(req llm.CompletionRequest) {
 	if p == nil || p.settling == nil || len(p.prompts) == 0 || p.settling.Load() {
 		return
 	}
-	if len(req.Tools) == 0 || !p.seenModel.Load() {
+	if len(req.Tools) == 0 {
 		return
 	}
-	for i := len(req.Messages) - 1; i >= 0; i-- {
-		m := req.Messages[i]
+	count := p.countPromptTurns(req.Messages)
+	p.baselineMu.Lock()
+	if !p.baselineSet {
+		p.baselineSet = true
+		p.baseline = count
+		p.baselineMu.Unlock()
+		return
+	}
+	grew := count > p.baseline
+	p.baselineMu.Unlock()
+	if !grew && !p.seenModel.Load() {
+		return
+	}
+	if p.trailingRunHasPrompt(req.Messages) {
+		p.settling.Store(true)
+	}
+}
+
+// trailingRunHasPrompt reports whether the trailing contiguous RoleUser run
+// (todo reminders skipped) carries one of the settlement prompts.
+func (p *settlementGuardProvider) trailingRunHasPrompt(msgs []llm.Message) bool {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
 		if m.Role != llm.RoleUser {
-			return
+			return false
 		}
 		if llm.IsTodoReminder(m) {
 			continue
 		}
-		for _, b := range m.Content {
-			if b.Type != llm.BlockText {
-				continue
-			}
-			text := strings.TrimSpace(noaadapter.StripRefTag(b.Text))
-			if text == "" {
-				continue
-			}
-			for _, prompt := range p.prompts {
-				if text == prompt {
-					p.settling.Store(true)
-					return
-				}
+		if p.messageHasPrompt(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// countPromptTurns counts the user messages that carry a settlement prompt.
+func (p *settlementGuardProvider) countPromptTurns(msgs []llm.Message) int {
+	n := 0
+	for _, m := range msgs {
+		if m.Role == llm.RoleUser && !llm.IsTodoReminder(m) && p.messageHasPrompt(m) {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *settlementGuardProvider) messageHasPrompt(m llm.Message) bool {
+	for _, b := range m.Content {
+		if b.Type != llm.BlockText {
+			continue
+		}
+		text := strings.TrimSpace(noaadapter.StripRefTag(b.Text))
+		if text == "" {
+			continue
+		}
+		for _, prompt := range p.prompts {
+			if settlementTextMatches(text, prompt) {
+				return true
 			}
 		}
 	}
+	return false
+}
+
+// settlementTextMatches accepts the prompt as the whole block or as its leading
+// or trailing part, so a prefix/suffix added around Norma's injected wrap-up
+// prompt (a reason line, a reminder) still arms the guard.
+func settlementTextMatches(text, prompt string) bool {
+	return text == prompt || strings.HasPrefix(text, prompt) || strings.HasSuffix(text, prompt)
 }
 
 func (p *settlementGuardProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
@@ -1222,7 +1279,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// empty user message.
 	input := overview
 	if strings.TrimSpace(input) == "" {
-		input = "Start executing the intent claimed in system: do only it, produce only facts, assets, findings, stop when done."
+		input = "Start executing the claimed intent: do only it, produce only facts, assets, findings, stop when done."
 	}
 	if limits := workerRunLimitsLine(ctx, maxDur, opts.MaxTurns); limits != "" {
 		input += "\n\n" + limits

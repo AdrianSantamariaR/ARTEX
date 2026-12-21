@@ -741,3 +741,92 @@ func TestEnableNoaPreservesVolatileTailPastDynamicBoundary(t *testing.T) {
 		t.Fatalf("volatile RSI lesson missing after DynamicBoundary: %q", volatile)
 	}
 }
+
+// TestSettlementGuardArmsWithoutCompletedTurn covers a run whose live turns
+// never completed cleanly (seenModel stays false): the settlement prompt Norma
+// appended during this run must still arm the guard, because the request now
+// carries more settlement-prompt turns than the run's first request did.
+func TestSettlementGuardArmsWithoutCompletedTurn(t *testing.T) {
+	var settling atomic.Bool
+	errProv := &stopReasonProvider{
+		fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+			return llm.Message{}, "", fmt.Errorf("stream reset")
+		},
+	}
+	p := wrapSettlementGuardProvider(errProv, &settling, &harness.Settlement{Prompt: settleWrapUpPrompt})
+	tools := []llm.ToolSchema{{Name: "Bash"}}
+	stream := func(msgs []llm.Message) {
+		for _, err := range p.Stream(t.Context(), llm.CompletionRequest{Tools: tools, Messages: msgs}) {
+			if err != nil {
+				break
+			}
+		}
+	}
+	stream([]llm.Message{llm.UserText("launch")})
+	if settling.Load() {
+		t.Fatalf("first request armed settlement")
+	}
+	stream([]llm.Message{
+		llm.UserText("launch"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("working")}},
+		llm.UserText(settleWrapUpPrompt),
+	})
+	if !settling.Load() {
+		t.Fatalf("settlement prompt appended during this run did not arm the guard without a completed turn")
+	}
+}
+
+// TestSettlementGuardResumedPromptDoesNotArmWithoutNewTurn keeps the resume
+// protection: a transcript that already ends with the settlement prompt must
+// not arm on a retry of the same request when no turn completed.
+func TestSettlementGuardResumedPromptDoesNotArmWithoutNewTurn(t *testing.T) {
+	var settling atomic.Bool
+	errProv := &stopReasonProvider{
+		fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+			return llm.Message{}, "", fmt.Errorf("prompt is too long")
+		},
+	}
+	p := wrapSettlementGuardProvider(errProv, &settling, &harness.Settlement{Prompt: settleWrapUpPrompt})
+	resumed := []llm.Message{
+		llm.UserText("launch"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("prior work")}},
+		llm.UserText(settleWrapUpPrompt),
+	}
+	for range 2 {
+		for _, err := range p.Stream(t.Context(), llm.CompletionRequest{Tools: []llm.ToolSchema{{Name: "Bash"}}, Messages: resumed}) {
+			if err != nil {
+				break
+			}
+		}
+	}
+	if settling.Load() {
+		t.Fatalf("resumed transcript ending in the settlement prompt armed the guard")
+	}
+}
+
+// TestSettlementGuardMatchesWrappedPrompt arms when the wrap-up prompt arrives
+// with a prefix or suffix in the same text block.
+func TestSettlementGuardMatchesWrappedPrompt(t *testing.T) {
+	for name, text := range map[string]string{
+		"prefixed": "[reason: timeout]\n" + settleWrapUpPrompt,
+		"suffixed": settleWrapUpPrompt + "\n\n(reminder: be brief)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var settling atomic.Bool
+			p := wrapSettlementGuardProvider(&captureReqProvider{}, &settling, &harness.Settlement{Prompt: settleWrapUpPrompt})
+			tools := []llm.ToolSchema{{Name: "Bash"}}
+			for range p.Stream(t.Context(), llm.CompletionRequest{Tools: tools, Messages: []llm.Message{llm.UserText("launch")}}) {
+			}
+			msgs := []llm.Message{
+				llm.UserText("launch"),
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("working")}},
+				llm.UserText(text),
+			}
+			for range p.Stream(t.Context(), llm.CompletionRequest{Tools: tools, Messages: msgs}) {
+			}
+			if !settling.Load() {
+				t.Fatalf("wrapped settlement prompt (%s) did not arm the guard", name)
+			}
+		})
+	}
+}

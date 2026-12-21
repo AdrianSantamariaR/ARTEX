@@ -411,11 +411,11 @@ func TestTaskBriefExcludesAbandonedGoalsAndCountsBlankOmissions(t *testing.T) {
 	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
 
 	store := d.Exploration(task.ExplorationID)
-	openID, err := store.AddGoal(map[string]any{"text": "Real active goal"}, "operator")
+	rootID, err := store.AddGoal(map[string]any{"text": "Original root goal"}, "operator")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Blank open goal should not appear in ActiveGoals and should be reflected in OmittedGoals.
+	// Blank open goal must be excluded from both ActiveGoals and OmittedGoals.
 	if _, err := store.AddGoal(map[string]any{"text": "   "}, "operator"); err != nil {
 		t.Fatal(err)
 	}
@@ -432,11 +432,29 @@ func TestTaskBriefExcludesAbandonedGoalsAndCountsBlankOmissions(t *testing.T) {
 
 	ts := NewToolSet(store, "work#3")
 	brief := ts.taskBriefData(t.Context())
-	if len(brief.ActiveGoals) != 1 || brief.ActiveGoals[0]["id"] != openID {
-		t.Fatalf("ActiveGoals = %+v, want only open goal #%d", brief.ActiveGoals, openID)
+	if len(brief.ActiveGoals) != 1 || brief.ActiveGoals[0]["id"] != rootID {
+		t.Fatalf("ActiveGoals = %+v, want only root open goal #%d", brief.ActiveGoals, rootID)
 	}
-	if brief.OmittedGoals != 1 {
-		t.Fatalf("OmittedGoals = %d, want 1 (for skipped blank open goal)", brief.OmittedGoals)
+	if brief.OmittedGoals != 0 {
+		t.Fatalf("OmittedGoals = %d, want 0 (blank open goal excluded from count)", brief.OmittedGoals)
+	}
+
+	// Adding 20 more open sub-goals must still retain the original root goal
+	// first and report exact OmittedGoals across non-empty open goals.
+	for i := 0; i < 20; i++ {
+		if _, err := store.AddGoal(map[string]any{"text": "Sub-goal " + itoa(int64(i))}, "planner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	brief2 := ts.taskBriefData(t.Context())
+	if len(brief2.ActiveGoals) != taskBriefMaxGoals {
+		t.Fatalf("len(ActiveGoals) = %d, want %d", len(brief2.ActiveGoals), taskBriefMaxGoals)
+	}
+	if brief2.ActiveGoals[0]["id"] != rootID {
+		t.Fatalf("ActiveGoals[0] = %+v, want original root goal #%d preserved first", brief2.ActiveGoals[0], rootID)
+	}
+	if wantOmitted := 21 - taskBriefMaxGoals; brief2.OmittedGoals != wantOmitted {
+		t.Fatalf("OmittedGoals = %d, want %d", brief2.OmittedGoals, wantOmitted)
 	}
 }
 

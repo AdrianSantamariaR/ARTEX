@@ -360,10 +360,13 @@ func TestCacheAwareCompactionForkedSummaryReusesLivePrefix(t *testing.T) {
 			},
 		},
 	}}
+	temp := 0.25
 	liveReq := llm.CompletionRequest{
 		System:          []string{"STATIC SYS", "DYNAMIC SYS"},
 		DynamicBoundary: 1,
 		Tools:           liveTools,
+		Thinking:        "enabled",
+		Temperature:     &temp,
 		Messages:        []llm.Message{reminder, llm.UserText("launch")},
 	}
 	for range snapProv.Stream(context.Background(), liveReq) {
@@ -406,6 +409,12 @@ func TestCacheAwareCompactionForkedSummaryReusesLivePrefix(t *testing.T) {
 	}
 	if fork.req.MaxTokens != 12000 {
 		t.Fatalf("fork MaxTokens = %d, want 12000", fork.req.MaxTokens)
+	}
+	if fork.req.Thinking != "enabled" {
+		t.Fatalf("fork Thinking = %q, want enabled", fork.req.Thinking)
+	}
+	if fork.req.Temperature == nil || *fork.req.Temperature != 0.25 {
+		t.Fatalf("fork Temperature = %v, want 0.25", fork.req.Temperature)
 	}
 	if len(fork.req.Messages) != len(msgs)-c.cfg.KeepRecent+2 {
 		t.Fatalf("fork messages = %d, want %d (reminder + summarized head + prompt)",
@@ -1092,10 +1101,11 @@ func (p *callKindRecordingProvider) Stream(ctx context.Context, req llm.Completi
 }
 
 // TestCacheAwareSummarizerRejectsBadFallbacksAndRefusals verifies that empty
-// <summary></summary>, unclosed tags, max_tokens, refusal/content_filter, and
-// abruptly ended streams are rejected on BOTH the primary fork and Norma's
-// fallback so working history is never replaced with unusable text, while
-// overflow PTL retry in the fallback remains intact.
+// <summary></summary>, unclosed tags, refusal/content_filter, and abruptly
+// ended streams are rejected on BOTH the primary fork and Norma's fallback so
+// working history is never replaced with unusable text, while overflow PTL
+// retry in the fallback remains intact. (Output-limit truncation is salvaged by
+// the fallback; see TestCacheAwareSummarizerSalvagesTruncatedFallback.)
 func TestCacheAwareSummarizerRejectsBadFallbacksAndRefusals(t *testing.T) {
 	badCases := []struct {
 		name       string
@@ -1106,7 +1116,6 @@ func TestCacheAwareSummarizerRejectsBadFallbacksAndRefusals(t *testing.T) {
 		{"empty_summary_tag", "<summary></summary>", "end_turn", false},
 		{"unclosed_analysis", "<analysis>partial reasoning...", "end_turn", false},
 		{"unclosed_summary", "<summary>partial summary...", "end_turn", false},
-		{"max_tokens_stop", "<summary>cut off</summary>", "max_tokens", false},
 		{"refusal_stop", "I cannot summarize that.", "refusal", false},
 		{"content_filter_stop", "blocked", "content_filter", false},
 		{"abrupt_stream_eof", "<summary>ok</summary>", "", true},
@@ -1192,5 +1201,53 @@ func (p *rawStreamProvider) Stream(_ context.Context, _ llm.CompletionRequest) i
 			return
 		}
 		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+// TestCacheAwareSummarizerSalvagesTruncatedFallback verifies that a summary cut
+// off by a small session max_tokens no longer fails compaction outright: the
+// cache-safe fork still rejects the truncation, but the last-resort fallback
+// keeps the text already written (marked as truncated) instead of erroring.
+func TestCacheAwareSummarizerSalvagesTruncatedFallback(t *testing.T) {
+	cases := []struct {
+		name, text, stopReason, want string
+		ok                           bool
+	}{
+		{"unclosed_summary_max_tokens", "<analysis>a</analysis><summary>Goal: map the API; found /admin", "max_tokens", "Goal: map the API; found /admin", true},
+		{"closed_summary_length", "<summary>complete body</summary>", "length", "complete body", true},
+		{"analysis_only_max_tokens", "<analysis>scanned host, found login form", "max_tokens", "scanned host, found login form", true},
+		{"empty_max_tokens", "<analysis>   ", "max_tokens", "", false},
+	}
+	for _, nonStreaming := range []bool{false, true} {
+		mode := "stream"
+		if nonStreaming {
+			mode = "complete"
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				snapProv := &prefixSnapshotProvider{}
+				snapProv.capture(context.Background(), llm.CompletionRequest{
+					System: []string{"SYS"}, Tools: []llm.ToolSchema{{Name: "Bash"}},
+				})
+				prov := &rawStreamProvider{text: tc.text, stopReason: tc.stopReason}
+				sum := newCacheSafeSummarizer(prov, snapProv, compaction.Config{MaxOutputTokens: 4096}, nonStreaming)
+				got, err := sum(context.Background(), convPlainConversation(4))
+				if !tc.ok {
+					if err == nil || got != "" {
+						t.Fatalf("empty truncation was accepted: got=%q err=%v", got, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("truncated fallback failed compaction: %v", err)
+				}
+				if !strings.Contains(got, tc.want) || !strings.Contains(got, "truncated at the output token limit") {
+					t.Fatalf("salvaged summary = %q, want body %q plus truncation marker", got, tc.want)
+				}
+				if strings.Contains(got, "<analysis>") || strings.Contains(got, "<summary>") {
+					t.Fatalf("salvaged summary kept raw tags: %q", got)
+				}
+			})
+		}
 	}
 }

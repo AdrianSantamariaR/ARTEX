@@ -915,6 +915,32 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 	return scanNodes(rows)
 }
 
+// ListOpenGoals returns up to limit oldest-first open goals that have non-empty
+// text, together with the total count of non-empty open goals. Ordering oldest
+// first ensures the original root/operator goals are never displaced as
+// sub-goals accumulate, and filtering blank text in SQL keeps the total count
+// exact with respect to rendered entries.
+func (s *ExplorationStore) ListOpenGoals(limit int) ([]*Node, int, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	const where = ` WHERE exploration_id=$1 AND kind='goal' AND state='open' AND btrim(COALESCE(payload->>'text','')) <> ''`
+	var total int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes`+where, s.expID).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes`+where+` ORDER BY id ASC LIMIT $2`, s.expID, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	nodes, err := scanNodes(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	return nodes, total, nil
+}
+
 // ListByKindPage returns one newest-first page of nodes of a kind for reverse
 // pagination: up to `limit` nodes with id < `before` (before<=0 = the newest page).
 // hasMore reports whether still-older nodes exist, so a client (e.g. the worker

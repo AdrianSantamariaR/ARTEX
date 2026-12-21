@@ -126,7 +126,7 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 		return brief
 	}
 
-	if goals, totalGoals, err := t.ts.NodesPage(db.NodeFilter{Kinds: []string{db.KindGoal}, States: []string{"open"}}, 1, taskBriefMaxGoals); err == nil {
+	if goals, totalGoals, err := t.ts.ListOpenGoals(taskBriefMaxGoals); err == nil {
 		for _, g := range goals {
 			var p map[string]any
 			_ = json.Unmarshal(g.Payload, &p)

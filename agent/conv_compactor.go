@@ -92,6 +92,16 @@ type prefixSnapshot struct {
 	DynamicBoundary int
 	Tools           []llm.ToolSchema
 	Reminder        *llm.Message
+	Thinking        string
+	Temperature     *float64
+}
+
+func cloneFloat64Ptr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
 }
 
 func (s prefixSnapshot) clone() prefixSnapshot {
@@ -100,6 +110,8 @@ func (s prefixSnapshot) clone() prefixSnapshot {
 		System:          cloneStringSlice(s.System),
 		DynamicBoundary: s.DynamicBoundary,
 		Tools:           cloneToolSchemas(s.Tools),
+		Thinking:        s.Thinking,
+		Temperature:     cloneFloat64Ptr(s.Temperature),
 	}
 	if s.Reminder != nil {
 		m := cloneMessage(*s.Reminder)
@@ -126,6 +138,8 @@ func (p *prefixSnapshotProvider) capture(ctx context.Context, req llm.Completion
 		System:          cloneStringSlice(req.System),
 		DynamicBoundary: req.DynamicBoundary,
 		Tools:           cloneToolSchemas(req.Tools),
+		Thinking:        req.Thinking,
+		Temperature:     cloneFloat64Ptr(req.Temperature),
 	}
 	if len(req.Messages) > 0 {
 		first := req.Messages[0]
@@ -330,14 +344,51 @@ func isRejectedSummaryStopReason(sr string) bool {
 	}
 }
 
+// isTruncatedSummaryStopReason reports an output-limit stop (the summary ran
+// out of max_tokens), as opposed to a refusal or a context-window overflow.
+func isTruncatedSummaryStopReason(sr string) bool {
+	switch strings.ToLower(strings.TrimSpace(sr)) {
+	case "max_tokens", "length":
+		return true
+	default:
+		return false
+	}
+}
+
+// salvageTruncatedSummary keeps what a summary cut off by the output limit
+// already wrote, so the last-resort fallback still compacts when the session's
+// max_tokens is small (the cap is kept because providers reject a larger one).
+// It prefers the <summary> body, else the <analysis> body, else the raw text,
+// and marks the result as truncated. ok=false when nothing usable remains.
+func salvageTruncatedSummary(raw string) (string, bool) {
+	body := raw
+	if i := strings.LastIndex(raw, "<summary>"); i >= 0 {
+		body = raw[i+len("<summary>"):]
+		if j := strings.Index(body, "</summary>"); j >= 0 {
+			body = body[:j]
+		}
+	} else if i := strings.Index(raw, "<analysis>"); i >= 0 {
+		body = raw[i+len("<analysis>"):]
+		if j := strings.Index(body, "</analysis>"); j >= 0 {
+			body = body[:j]
+		}
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return "", false
+	}
+	return "<summary>\n" + body + "\n\n[Summary truncated at the output token limit.]\n</summary>", true
+}
+
 func isSummaryStreamTerminal(ev llm.StreamEvent) bool {
 	return ev.Type == llm.SEMessageStop || (ev.Type == llm.SEMessageDelta && strings.TrimSpace(ev.StopReason) != "")
 }
 
 // validatingSummaryProvider wraps the provider passed into Norma's fallback
 // compaction.ProviderSummarizer so empty <summary></summary> tags, unclosed
-// tags, tool calls, truncated/refused stop reasons, and abruptly terminated
-// streams are rejected BEFORE Norma formats or accepts them, while provider
+// tags, tool calls, refused stop reasons, and abruptly terminated streams are
+// rejected BEFORE Norma formats or accepts them (an output-limit truncation is
+// salvaged via salvageTruncatedSummary when it holds usable text), while provider
 // errors (such as prompt-too-long overflow) still propagate untouched to
 // preserve Norma's PTL retry loop.
 type validatingSummaryProvider struct {
@@ -351,6 +402,11 @@ func (p *validatingSummaryProvider) Complete(ctx context.Context, req llm.Comple
 	}
 	if messageHasToolUse(msg) {
 		return llm.Message{}, sr, usage, errors.New("compaction fallback attempted tool use")
+	}
+	if isTruncatedSummaryStopReason(sr) {
+		if salvaged, ok := salvageTruncatedSummary(msg.Text()); ok {
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(salvaged)}}, sr, usage, nil
+		}
 	}
 	if isRejectedSummaryStopReason(sr) {
 		return llm.Message{}, sr, usage, errors.New("compaction fallback stopped with rejected reason: " + sr)
@@ -385,6 +441,14 @@ func (p *validatingSummaryProvider) Stream(ctx context.Context, req llm.Completi
 		if messageHasToolUse(msg) {
 			yield(llm.StreamEvent{}, errors.New("compaction fallback attempted tool use"))
 			return
+		}
+		if isTruncatedSummaryStopReason(acc.StopReason) {
+			if salvaged, ok := salvageTruncatedSummary(msg.Text()); ok {
+				if yield(llm.StreamEvent{Type: llm.SETextDelta, Text: salvaged}, nil) {
+					yield(llm.StreamEvent{Type: llm.SEMessageStop, StopReason: acc.StopReason}, nil)
+				}
+				return
+			}
 		}
 		if isRejectedSummaryStopReason(acc.StopReason) {
 			yield(llm.StreamEvent{}, errors.New("compaction fallback stopped with rejected reason: "+acc.StopReason))
@@ -428,8 +492,8 @@ func summaryMaxOutputTokens(cfg compaction.Config) int {
 // overflow, output-limit truncation, refusal, incomplete stream, empty/malformed
 // summary, or tool_use output) falls back to Norma's ProviderSummarizer wrapped
 // in validatingSummaryProvider (which disables thinking, preserves PTL retries,
-// and rejects unusable fallback responses so working history is never replaced
-// by an empty or truncated boundary).
+// rejects empty, malformed or refused fallback responses, and salvages an
+// output-limit truncation instead of failing compaction outright).
 func newCacheSafeSummarizer(rawProv llm.Provider, snapProv *prefixSnapshotProvider, cfg compaction.Config, nonStreaming bool) compaction.Summarizer {
 	fallback := compaction.ProviderSummarizer(&validatingSummaryProvider{inner: rawProv}, cfg.MaxOutputTokens, nonStreaming)
 	maxOut := summaryMaxOutputTokens(cfg)
@@ -470,17 +534,20 @@ func runCacheSafeSummary(ctx context.Context, p llm.Provider, snap prefixSnapsho
 		reqMsgs = append(reqMsgs, cloneMessage(m))
 	}
 	reqMsgs = append(reqMsgs, llm.UserText(cacheSafeSummaryPrompt))
-	// Thinking is deliberately left empty here (inheriting the live provider's
-	// thinking configuration) so reasoning models match the exact cached KV
-	// prefix. If reasoning exhausts MaxTokens or produces an incomplete tag,
-	// newCacheSafeSummarizer rejects the truncated response and falls back to
-	// Norma's ProviderSummarizer (which explicitly sets Thinking: "disabled").
+	// Thinking and Temperature are replayed verbatim from the live prefix
+	// snapshot (inheriting the live provider's configuration when empty/nil) so
+	// reasoning models match the exact cached KV prefix. If reasoning exhausts
+	// MaxTokens or produces an incomplete tag, newCacheSafeSummarizer rejects
+	// the truncated response and falls back to Norma's ProviderSummarizer (which
+	// explicitly sets Thinking: "disabled").
 	req := llm.CompletionRequest{
 		System:          cloneStringSlice(snap.System),
 		DynamicBoundary: snap.DynamicBoundary,
 		Messages:        reqMsgs,
 		Tools:           cloneToolSchemas(snap.Tools),
 		MaxTokens:       maxOut,
+		Thinking:        snap.Thinking,
+		Temperature:     cloneFloat64Ptr(snap.Temperature),
 	}
 	callCtx := llmrec.WithCallKind(ctx, "summary")
 	if nonStreaming {
