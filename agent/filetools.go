@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -665,6 +666,10 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 		showLines = *in.LineNums
 	}
 	typeGlobs := grepTypeGlobs(in.Type)
+	var globs []string
+	if in.Glob != "" {
+		globs = expandBraces(in.Glob)
+	}
 	var results []grepFileHit
 	scan := func(p, shown string) {
 		data, err := w.readFile(filepath.FromSlash(p))
@@ -691,16 +696,16 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 				}
 				return nil
 			}
-			name := path.Base(p)
-			if in.Glob != "" {
-				if ok, _ := path.Match(in.Glob, name); !ok {
-					return nil
-				}
-			}
-			if len(typeGlobs) > 0 && !grepMatchAny(typeGlobs, name) {
+			shown := relUnder(base, p)
+			// As in ripgrep, a glob with a "/" matches the path below the
+			// searched directory.
+			if len(globs) > 0 && !slices.ContainsFunc(globs, func(g string) bool { return globMatch(g, shown) }) {
 				return nil
 			}
-			scan(p, relUnder(base, p))
+			if len(typeGlobs) > 0 && !grepMatchAny(typeGlobs, path.Base(p)) {
+				return nil
+			}
+			scan(p, shown)
 			return nil
 		})
 	} else {
@@ -739,6 +744,28 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 		out += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, in.Offset+len(kept))
 	}
 	return actool.Text(w.capture(out)), nil
+}
+
+// expandBraces expands the "{a,b}" alternatives of a glob, which path.Match does
+// not know: "*.{ts,tsx}" gives "*.ts" and "*.tsx". A pattern without a complete
+// brace group is returned as it is.
+func expandBraces(pattern string) []string {
+	open := strings.IndexByte(pattern, '{')
+	if open < 0 {
+		return []string{pattern}
+	}
+	end := strings.IndexByte(pattern[open:], '}')
+	if end < 0 {
+		return []string{pattern}
+	}
+	end += open
+	var out []string
+	for alt := range strings.SplitSeq(pattern[open+1:end], ",") {
+		for _, rest := range expandBraces(pattern[end+1:]) {
+			out = append(out, pattern[:open]+alt+rest)
+		}
+	}
+	return out
 }
 
 // grepFileTypes maps a ripgrep-style file type to its globs (the SDK's subset).
