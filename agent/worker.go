@@ -4,19 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/noaadapter"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
@@ -182,9 +187,258 @@ func (w *Worker) RunTimeout() time.Duration {
 }
 
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
-// turn/time budget: stop probing, write back what was found, then end with a
-// plain-text one-liner (which becomes this run's displayed result).
-const settleWrapUpPrompt = "You are about to be terminated because your budget is exhausted. Do not run any more commands/probes. Please, in order: (1) write back everything you have identified above but not yet written back, item by item — new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed findings with report_finding; (2) **finally, in a single standalone sentence of plain text** summarize what you did and which key conclusions you reached (this sentence is shown as this run's result — be sure to output it)."
+// turn/time budget: stop probing, write back what was found, leave a checkpoint
+// for work that did not finish (the planner finds it through its planning
+// continuations), then end with a plain-text one-liner (which becomes this
+// run's displayed result).
+const settleWrapUpPrompt = "You are about to be terminated because your budget is exhausted. Do not run any more commands/probes. Please, in order: (1) write back everything you have identified above but not yet written back, item by item: new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed findings with report_finding; (2) if you leave work unfinished (a build, a download, a scan or an exploit attempt that did not complete), record it with record_fact, outcome incomplete, and a checkpoint that says what is already done, the path of the files it left in your work directory, the command that was running and the next step, so that it can be continued instead of started over; never copy literal secrets (passwords, tokens, cookies, Authorization headers) into the checkpoint; (3) **finally, in a single standalone sentence of plain text** summarize what you did and which key conclusions you reached (this sentence is shown as this run's result, so be sure to output it)."
+
+// workerStartInstruction closes the per-intent mandate (delivered through
+// Norma's SystemReminderFunc when ARTEX_CACHE_PREFIX is on, or in the legacy
+// system tail when it is off).
+const workerStartInstruction = "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
+
+// settlementToolBlockedMsg is returned by the wrap-up settlement PreToolUse hook
+// for command-execution tools. Keeping the tool schemas stable during wrap-up
+// preserves the provider's cached System+Tools prefix; the hook enforces the
+// same "stop probing" policy locally instead of hiding tools from the request.
+const settlementToolBlockedMsg = "Wrap-up phase: command execution tools are disabled; persist collected facts, assets, and findings with record_fact / insert_assets / report_finding, then provide your one-sentence summary."
+
+// settlementToolBlocked reports whether a tool is disabled during the worker's
+// wrap-up settlement phase.
+func settlementToolBlocked(name string) bool {
+	switch name {
+	case "Bash", "shell_open", "shell_send":
+		return true
+	default:
+		return false
+	}
+}
+
+// isSettlementToolBlockedResult reports whether a tool result is the
+// settlement guard's PreToolUse refusal. The tool never executed, so the
+// failure-loop detector must not count it as a repeated tool failure.
+func isSettlementToolBlockedResult(output string) bool {
+	return strings.Contains(output, settlementToolBlockedMsg)
+}
+
+// settlementPrompts returns the trimmed, non-empty wrap-up prompts configured
+// for this run: the fallback Prompt plus any PromptByReason entries.
+func settlementPrompts(s *harness.Settlement) []string {
+	if s == nil {
+		return nil
+	}
+	seen := make(map[string]bool, 1+len(s.PromptByReason))
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	add(s.Prompt)
+	for _, p := range s.PromptByReason {
+		add(p)
+	}
+	return out
+}
+
+// settlementGuardProvider observes every model request and arms the shared
+// settling flag once Norma's settlement prompt is the newest substantive user
+// turn. Once set the flag stays set for the rest of the run. The request is
+// forwarded unchanged (including Tools), so the provider-side cache prefix stays
+// identical between normal and wrap-up turns.
+type settlementGuardProvider struct {
+	inner     llm.Provider
+	settling  *atomic.Bool
+	prompts   []string
+	seenModel atomic.Bool // true once at least one model turn has been dispatched in this run
+
+	// baseline counts the settlement-prompt user turns already present in this
+	// run's first live request (a resumed transcript). A later request carrying
+	// more of them proves Norma appended the prompt during this run, which arms
+	// settling even when no live turn ever completed cleanly (seenModel false).
+	baselineMu  sync.Mutex
+	baselineSet bool
+	baseline    int
+}
+
+func wrapSettlementGuardProvider(inner llm.Provider, settling *atomic.Bool, settle *harness.Settlement) llm.Provider {
+	if inner == nil {
+		return nil
+	}
+	prompts := settlementPrompts(settle)
+	if settling == nil || len(prompts) == 0 {
+		return inner
+	}
+	return &settlementGuardProvider{
+		inner:    inner,
+		settling: settling,
+		prompts:  prompts,
+	}
+}
+
+// observe arms settling when the trailing contiguous user-message run carries
+// one of this run's settlement prompts AND that prompt was appended during this
+// run. "Appended during this run" means either a live turn already completed
+// (seenModel) or the request holds more settlement-prompt user turns than this
+// run's first live request did. The first live request itself never arms, so
+// resumed transcripts (including a Turn-1 overflow + reactive-compaction retry)
+// never false-trigger even if a custom wrap-up prompt equals "Continue.".
+// Scanning the whole trailing contiguous RoleUser run ensures a trailing
+// todo/NOA reminder never masks the settlement prompt, and noaadapter.StripRefTag
+// normalizes NOA's trailing <noa-ref .../> tags so settlement enforcement works
+// identically with NOA enabled.
+func (p *settlementGuardProvider) observe(req llm.CompletionRequest) {
+	if p == nil || p.settling == nil || len(p.prompts) == 0 || p.settling.Load() {
+		return
+	}
+	if len(req.Tools) == 0 {
+		return
+	}
+	count := p.countPromptTurns(req.Messages)
+	p.baselineMu.Lock()
+	if !p.baselineSet {
+		p.baselineSet = true
+		p.baseline = count
+		p.baselineMu.Unlock()
+		return
+	}
+	grew := count > p.baseline
+	p.baselineMu.Unlock()
+	if !grew && !p.seenModel.Load() {
+		return
+	}
+	if p.trailingRunHasPrompt(req.Messages) {
+		p.settling.Store(true)
+	}
+}
+
+// trailingRunHasPrompt reports whether the trailing contiguous RoleUser run
+// (todo reminders skipped) carries one of the settlement prompts.
+func (p *settlementGuardProvider) trailingRunHasPrompt(msgs []llm.Message) bool {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Role != llm.RoleUser {
+			return false
+		}
+		if llm.IsTodoReminder(m) {
+			continue
+		}
+		if p.messageHasPrompt(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// countPromptTurns counts the user messages that carry a settlement prompt.
+func (p *settlementGuardProvider) countPromptTurns(msgs []llm.Message) int {
+	n := 0
+	for _, m := range msgs {
+		if m.Role == llm.RoleUser && !llm.IsTodoReminder(m) && p.messageHasPrompt(m) {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *settlementGuardProvider) messageHasPrompt(m llm.Message) bool {
+	for _, b := range m.Content {
+		if b.Type != llm.BlockText {
+			continue
+		}
+		text := strings.TrimSpace(noaadapter.StripRefTag(b.Text))
+		if text == "" {
+			continue
+		}
+		for _, prompt := range p.prompts {
+			if settlementTextMatches(text, prompt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// settlementTextMatches accepts the prompt as the whole block or as its leading
+// or trailing part, so a prefix/suffix added around Norma's injected wrap-up
+// prompt (a reason line, a reminder) still arms the guard.
+func settlementTextMatches(text, prompt string) bool {
+	return text == prompt || strings.HasPrefix(text, prompt) || strings.HasSuffix(text, prompt)
+}
+
+func (p *settlementGuardProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	live := llmrec.CallKindFrom(ctx) != "summary" && len(req.Tools) > 0
+	if live {
+		p.observe(req)
+	}
+	innerSeq := p.inner.Stream(ctx, req)
+	if !live || p.seenModel.Load() {
+		return innerSeq
+	}
+	return func(yield func(llm.StreamEvent, error) bool) {
+		hadErr := false
+		sawEvent := false
+		for ev, err := range innerSeq {
+			if err != nil {
+				hadErr = true
+			} else {
+				sawEvent = true
+			}
+			if !yield(ev, err) {
+				return
+			}
+		}
+		if !hadErr && sawEvent && ctx.Err() == nil {
+			p.seenModel.Store(true)
+		}
+	}
+}
+
+func (p *settlementGuardProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	live := llmrec.CallKindFrom(ctx) != "summary" && len(req.Tools) > 0
+	if live {
+		p.observe(req)
+	}
+	msg, sr, usage, err := p.inner.Complete(ctx, req)
+	if live && err == nil && ctx.Err() == nil {
+		p.seenModel.Store(true)
+	}
+	return msg, sr, usage, err
+}
+
+// settlementToolBlockHook denies command-execution tools while settling. Other
+// tools (record_fact, insert_assets, report_finding, ...) still pass through.
+type settlementToolBlockHook struct {
+	inner    harness.HookRunner
+	settling *atomic.Bool
+}
+
+func (h settlementToolBlockHook) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
+	if h.settling != nil && h.settling.Load() && settlementToolBlocked(name) {
+		return true, settlementToolBlockedMsg, nil
+	}
+	if h.inner != nil {
+		return h.inner.PreToolUse(ctx, name, input)
+	}
+	return false, "", nil
+}
+
+func (h settlementToolBlockHook) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	if h.inner != nil {
+		h.inner.PostToolUse(ctx, name, input, result, isErr)
+	}
+}
+
+func (h settlementToolBlockHook) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
+	if h.inner != nil {
+		return h.inner.Stop(ctx, messages)
+	}
+	return false, nil, ""
+}
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
@@ -326,7 +580,7 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 - **Confirmed vulnerability → report_finding (exploration graph, with PoC, pass intent_id)**: **use it only when you actually triggered it this time and obtained reproducible evidence (request/response or command output)**. It is strictly forbidden to treat "version/fingerprint matching a CVE", "the parameter looks injectable", or "inference from external vulnerability databases/changelogs/code diffs" as confirmed, and don't substitute querying a CVE database or comparing patch versions for actually triggering it. Can't trigger it but suspicion remains → record an inferred fact with record_fact (the suspicion point + why it couldn't be triggered) for the planner; don't force it into a finding. Before registering, check list_findings / list_task_findings for an existing finding with the same root cause, endpoint, and parameter: the same defect again means extending that finding's evidence, not registering a duplicate (duplicates burn reviewer trust); a genuinely distinct entry point, parameter, or privilege level remains its own finding per the adversarial gate. When your confidence is not high, also fill report_finding's optional fields: counterevidence = what you tested that did not work; confidence_rationale = why the conclusion holds. Both are optional and never block reporting.
 
 
-**Coordinate via task_brief (not trace reading)**: use the task_brief section in your prompt (or call task_brief / lease_status) to see active goals, open/running intents, host leases, hypotheses, capabilities, and the latest facts/findings; reserve get_worker_trace / search_all_worker_traces strictly for debugging raw execution details.
+**Coordinate via task_brief (not trace reading)**: use the task_brief section in your prompt (or call task_brief / lease_status) to see active goals, open/running intents, host leases, hypotheses, capabilities, and the latest facts/findings; reserve get_worker_trace / search_all_worker_traces strictly for debugging raw execution details. When you must inspect traces, prefer get_worker_trace(intent_id, q) when the intent is known (node-scoped); search_all_worker_traces searches step summaries by default — set include_detail=true only when full raw output is strictly required.
 
 **Route discovery completeness**: use the bundled curated wordlist at /opt/wordlists/api.txt (via $WORDLISTS_DIR/api.txt in sandbox containers, or ./wordlists/api.txt / skills/api-recon/wordlists/api.txt when running locally); before reporting a route space exhausted, pass record_coverage with discovery_artifact covering (a) wordlist_run, (b) nested_paths, (c) parameters_tested, (d) method_matrix, and (e) static_docs_js_reviewed.
 
@@ -337,7 +591,8 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 **Falsification-first and mutation budget**:
 - **Falsification-first**: before any multi-step exploitation chain, run a minimal single-variable differential probe (baseline vs probe on the same endpoint, recording both exchange_id values) to prove that the input actually controls downstream behavior.
 - **Mutation budget**: after 3 consecutive mutations of the same hypothesis with no observable state change (status, structure, headers, cookies, redirect, or field delta), stop syntactic variants on that axis, record the falsified constraint, and pivot. Check whether an intermediate client or proxy normalizes the HTTP framing, or whether the condition requires concurrent requests.
-- **Mandatory oracle and structured identifiers**: never run a loop of more than 20 requests against the same endpoint without first stating the measurable oracle you expect. Decompose structured identifiers (timestamp, random, or hex counter segments) and prefer direct calculation or binary search when an ordering or distance clue exists.
+- **Wire tools for framing and concurrency**: use RawHTTP (raw_wire for exact bytes, or a 1..4 request requests sequence sent on one TCP/TLS connection) when a hypothesis depends on a parsing difference between proxies/servers, ambiguous Content-Length/Transfer-Encoding framing, duplicate Content-Length, obfuscated headers/line endings, or pipelining — curl and standard clients normalize those bytes. For response-queue desync or internal vhost routing, send a multi-request sequence on one keep-alive connection: an ambiguous/obfuscated framing carrier followed by a normal witness request on the same socket, so it does not depend on other clients' traffic. RawHTTP also supports compiled desync_probe (carrier, smuggled, follower, variants: cl_te, te_cl, te_obf_vtab, te_obf_tab, te_obf_space_colon, dual_cl; arbitrary Host allowed on all parts while carrier.url remains egress-pinned), comparing variants deviations against baseline. When the hypothesis is a race/TOCTOU or any session, authentication, balance or authorization state read and written concurrently, use **RaceHTTP** — never emulate the race with Bash/Python threads or sequential curl; threads start at different times and miss the window. If RaceHTTP is unavailable in your tool list (traffic capture off), record the race hypothesis as blocked instead of emulating it. Put every request on one barrier: "requests" for distinct endpoints, or "single" + "count"; for a short asymmetric read/write race, use an asymmetric fan-out in one "requests" call (e.g. 1–3 mutating requests plus 10–20 concurrent reads on the same barrier, up to 32); when a write alters session state, re-establish or verify a valid session between bursts. RaceHTTP supports rounds (1..25, 256 total wire-request cap) plus optional between_rounds (single clean-connection request between barriers to reset or switch state) and returns buckets (minority buckets first) and exchange_ids. Mode "last_byte_h1" (or "h2_single_packet"): last_byte_h1 may target different endpoints/origins and carry different Cookie/Authorization headers; h2_single_packet requires one scheme://host:port and equal timeout_ms. Example (same-session illustrative): {"requests":[{"method":"GET","url":"http://host:port/state","headers":[{"name":"Cookie","value":"session=..."}]},{"method":"POST","url":"http://host:port/action","headers":[{"name":"Cookie","value":"session=..."}],"body":"..."}],"mode":"last_byte_h1"}
+- **Mandatory oracle and structured identifiers**: never run a loop of more than 20 requests against the same endpoint without first stating the measurable oracle you expect. Decompose structured identifiers (timestamp, random, or hex counter segments) and prefer direct calculation or binary search when an ordering or distance clue exists. When an endpoint expects a strongly typed observed identifier (UUID, 24-char hex, signed integer), test structural/arithmetic variations that keep the format first (confirm the oracle step with a second observation) before sending an incompatible scalar type that can trigger a fatal exception on a fragile server.
 
 After completing this intent, summarize in one sentence what you did and which facts you wrote back.
 
@@ -367,7 +622,7 @@ func workerTrafficBlock(recording bool) string {
 	if !recording {
 		return ""
 	}
-	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get / traffic_blob / traffic_messages: review responses, find already-visited resources — **check the traffic first, don't curl the same URL twice**. traffic_search **requires a host** and by default returns only 3 ultra-light index entries (id/method/url/status/resp_len, no response content) — explicitly raise limit when you need more; body_contains does full-text search in request/response bodies (at least 3 characters; supports substrings and CJK text, e.g. for passwords/keys/errors/internal addresses); to see one entry's raw content use traffic_get(id) — oversized bodies show as @blob sha256:<hash>, fetched in segments with traffic_blob(hash). WebSocket (status 101) and SSE (text/event-stream) records are captured too: traffic_get shows the handshake, and traffic_messages(id) lists their messages in order with direction and type."
+	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get / traffic_blob / traffic_messages: review responses, find already-visited resources — **check the traffic first, don't curl the same URL twice**. traffic_search **requires a host** and by default returns only 3 ultra-light index entries (id/method/url/status/resp_len, no response content) — explicitly raise limit when you need more; body_contains does full-text search in request/response bodies (at least 3 characters; supports substrings and CJK text, e.g. for passwords/keys/errors/internal addresses); to see one entry's raw content use traffic_get(id) — oversized bodies show as @blob sha256:<hash>, fetched in segments with traffic_blob(hash). WebSocket (status 101) and SSE (text/event-stream) records are captured too: traffic_get shows the handshake, and traffic_messages(id) lists their messages in order with direction and type.\n- traffic_signals(host): query deterministic passive and causal vulnerability leads for a host (including DIRTY_STATE_MUTATION, OOB_INTERACTION_CONFIRMED, TIMING_ANOMALY, PROXY_STACK, reflected parameters, error disclosures, weak JWTs, CORS, and access gaps) with sample exchange IDs before issuing redundant probes.\n- WAF 403/406 loop breaker: when a request keeps getting blocked by a WAF (ModSecurity/Cloudflare-style 403/406) and blind payload mutations through curl keep hitting the same block, do not loop curl variants. Use RawHTTP with waf_differential {benign_baseline, blocked_probe, variants}; it compiles and sends at most 24 deterministic RFC-conformant parsing-difference variants (form charset ibm037/ibm500/utf-16be/utf-16le, JSON \\uXXXX escapes, legal chunked splitting/extensions, multipart boundary/Content-Disposition changes, HPP first/last) on pinned connections and reports bypass_candidates plus recorded exchange IDs.\n- Out-of-band probes: when the oob_probe tool is available, use it for blind SSRF, blind XXE or deferred RCE/SSTI payloads instead of public callback services. The returned callback URL carries an opaque token bound to this task/intent; a matching callback is correlated to the exact emitting exchange and surfaced as a high-priority passive signal OOB_INTERACTION_CONFIRMED with origin_exchange_id. Verify that lead and record evidence/finding; if oob_probe is unavailable, record the blocker and continue non-OOB checks."
 }
 
 // promptWorkDir is the work-directory path shown to an agent in its prompt. In
@@ -493,18 +748,28 @@ func cachePrefixEnabled() bool {
 	return true
 }
 
+// workerSystemBody is the task-static prefix shared by the legacy and
+// cache-prefix worker prompts: the editable body plus the code-owned
+// untrusted-content, traffic-tool, and debrief blocks. The body comes from the
+// DB seed (or built-in default); caCert is present only when the recording MITM
+// is on, which is exactly when the traffic_* tools are registered.
+func workerSystemBody(proxyAddr, caCert, dataDir string) string {
+	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
+	// caCert is present only when the recording MITM is on, which is exactly when
+	// the traffic_* tools are registered — so it gates the traffic-tool note.
+	// Optional finding guidance is added for every role after tool resolution.
+	return body + untrustedContentTail(body) + workerGrantsRule + workerTrafficBlock(caCert != "") + workerDebriefBlock()
+}
+
 // workerSystemParts splits workerSystem at the first per-intent volatile
 // segment (workerArtifactSpec(runDir)) without reordering any text:
 //   - staticPart  = body + untrustedContentTail + workerTrafficBlock
 //   - dynamicHead = workerArtifactSpec(runDir) + noiseProfileBlock
 //
 // Custom DB prompts that reference {{.Now}} remain volatile inside staticPart.
+// Used by the legacy unsplit layout (ARTEX_CACHE_PREFIX=0).
 func workerSystemParts(proxyAddr, caCert, dataDir, runDir string) (staticPart, dynamicHead string) {
-	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
-	// caCert is present only when the recording MITM is on, which is exactly when
-	// the traffic_* tools are registered — so it gates the traffic-tool note.
-	// Optional finding guidance is added for every role after tool resolution.
-	staticPart = body + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + workerDebriefBlock()
+	staticPart = workerSystemBody(proxyAddr, caCert, dataDir)
 	dynamicHead = workerArtifactSpec(runDir) + noiseProfileBlock()
 	return staticPart, dynamicHead
 }
@@ -514,13 +779,50 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	return staticPart + dynamicHead
 }
 
+// workerStaticSystem builds the worker's 100% task-static system text for the
+// cache-prefix layout (ARTEX_CACHE_PREFIX on, the default): editable body +
+// code-owned tails, noise profile, and optional task operation constraints. It
+// carries no per-intent data, so every sibling worker in a task renders the
+// exact same bytes. The per-intent mandate (run dir, intent payload, start
+// instruction) rides in Norma's SystemReminderFunc instead.
+func workerStaticSystem(proxyAddr, caCert, dataDir string, ts *db.ExplorationStore, wantConstraints bool) string {
+	s := workerSystemBody(proxyAddr, caCert, dataDir) + noiseProfileBlock()
+	if wantConstraints {
+		s += constraintBlock(ts)
+	}
+	return s
+}
+
+// assembleWorkerStaticSystem builds the worker's task-static SystemPrompt with
+// DynamicBoundary = len(system), so deferred guidance and the
+// <available-deferred-tools> block stay inside the cached static prefix. RSI
+// lessons are framed with a per-run nonce and appended AFTER the boundary.
+func assembleWorkerStaticSystem(staticSys string, def DeferredInfo, lessonsBlock string) (system []string, boundary int) {
+	system, boundary = deferredSystem(staticSys, def)
+	if lessons := frameLessonsBlock(lessonsBlock); lessons != "" {
+		system = append(system, strings.TrimPrefix(lessons, "\n\n"))
+	}
+	return system, boundary
+}
+
+// workerIntentReminder builds the per-intent volatile mandate that Norma
+// injects via SystemReminderFunc on every request (after compaction view
+// selection and across transcript resume), while never storing it in the
+// conversation history. Moving it out of System keeps System + Tools
+// byte-identical across sibling workers.
+func workerIntentReminder(runDir string, intent *db.Node) string {
+	return workerArtifactSpec(runDir) + renderIntentTask(intent) + workerStartInstruction
+}
+
 // assembleWorkerSystem builds the worker's SystemPrompt segments and
 // DynamicBoundary. When split is false (default), it delegates directly to
-// deferredSystem(staticPart+dynamicTail, def). When split is true
-// (ARTEX_CACHE_PREFIX=1), it emits two segments [staticPart, dynamic] with
+// deferredSystem(staticPart+dynamicTail, def). When split is true,
+// it emits two segments [staticPart, dynamic] with
 // DynamicBoundary=1 so sibling workers in the same task share the cached static
 // prefix, absorbing the leading "\n\n" separator from workerArtifactSpec so
 // strings.Join(system, "\n\n") is byte-identical to the unsplit prompt.
+// Kept for the legacy unsplit opt-out path and callers that assemble that
+// layout; the default worker path uses assembleWorkerStaticSystem.
 func assembleWorkerSystem(staticPart, dynamicTail string, def DeferredInfo, split bool) (system []string, boundary int) {
 	if !split {
 		return deferredSystem(staticPart+dynamicTail, def)
@@ -627,6 +929,7 @@ func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	delete(data, "planning_continuations_error")
 	delete(data, "stagnation_warning")
 	delete(data, "unlocked_chains")
+	delete(data, "hypothesis_reassessment")
 	if digests, ok := data["cold_digests"].([]map[string]any); ok {
 		for _, digest := range digests {
 			if body, ok := digest["body"].(string); ok && len([]rune(body)) > 300 {
@@ -726,7 +1029,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	} // when report_finding lands, wake the planner on the spot with "which intent + finding"
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
-	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
+	// phase the tool list stays unchanged (cacheable prefix); settlementToolBlockHook
+	// denies the command-execution tools locally instead.
 	base := append(tsx.DropUnconfiguredGhidraTools(tsx.DropCoverageTools(tsx.WorkerTools())), w.extraTools...)
 	base = withWireTools(ctx, tsx, base)
 	// The worker deliberately gets no MultiEdit/Glob/Grep: precise file edits use Edit,
@@ -749,82 +1053,44 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, nodeSummary(intent)), "worker", base)
 	defer cleanup()
+	def = deferRareWorkerTools(tools, def)
 
-	// The intent is the worker's [sole duty, an invariant across the whole run] → it
-	// goes into the system prompt together with the launch instruction and the raw
-	// data of the intent's anchored target assets: the system prompt is rebuilt for
-	// every run and can never be compacted away, so the intent stays present in long
-	// runs, and a resumed run doesn't depend on whether the transcript kept that first
-	// message. The cost is the system prompt mixing in per-intent volatile data and
-	// losing cross-intent cache reuse; that is a deliberate trade (losing the intent is
-	// far worse than spending tokens). The divergence from the planner ("situation
-	// block in the user turn") is intentional: the planner itself is the intent
-	// producer with no single mandate; the worker has one. Only the [global situation
-	// overview] stays in the launch user message — it is degradable and tolerates
-	// staleness, so compacting it away is harmless.
+	// The intent is the worker's [sole duty, an invariant across the whole run].
+	// With the cache prefix on (default) the SystemPrompt is 100% task-static and
+	// the per-intent mandate rides in Norma's SystemReminderFunc, which is
+	// prepended to every model request after compaction and across resume without
+	// ever residing in the conversation history — keeping System + Tools
+	// byte-identical across sibling workers so the provider cache prefix is
+	// shared. Only the [global situation overview] stays in the launch user
+	// message — it is degradable and tolerates staleness, so compacting it away
+	// is harmless. ARTEX_CACHE_PREFIX=0 restores the legacy unsplit layout.
 	// This intent's dedicated work dir <workDir>/tasks/<taskID>/i<intentID> is created
 	// by the engine first.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	workerEnv := newDataEnvelope()
-	var overview string
-	if workerFullOverviewEnabled() {
-		overview = renderWorkerGraphOverview(tsx.graphOverviewDataFor(ctx, false), workerEnv)
+	var system []string
+	var boundary int
+	var systemReminderFunc func() string
+	if cachePrefixEnabled() {
+		staticSys := workerStaticSystem(w.proxyAddr, w.proxyCACert, w.workDir, ts, w.wantConstraints())
+		system, boundary = assembleWorkerStaticSystem(staticSys, def, w.lessonsBlock)
+		// A failed tool probe is retried by the next worker, so the block can differ
+		// between siblings: it rides with the per-intent mandate, not in System.
+		reminder := toolAvailabilityBlock(ctx) + workerIntentReminder(runDir, intent)
+		systemReminderFunc = func() string { return reminder }
 	} else {
-		overview = renderWorkerIntentProjection(tsx.buildWorkerIntentProjection(ctx, intent), workerEnv)
-	}
-	overview += workerEnv.wrap("intent_references", tsx.renderIntentReferences(ctx, intent.ID))
-	if brief := renderWorkerTaskBrief(tsx.taskBriefData(ctx), workerEnv); brief != "" {
-		if strings.TrimSpace(overview) == "" {
-			overview = workerEnv.intro() + brief
-		} else {
-			overview += brief
+		staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+		dynamicTail += toolAvailabilityBlock(ctx)
+		dynamicTail += frameLessonsBlock(w.lessonsBlock)
+		if w.wantConstraints() {
+			dynamicTail += constraintBlock(ts) // legacy: constraints ride with the volatile tail
 		}
+		dynamicTail += renderIntentTask(intent)
+		dynamicTail += workerStartInstruction
+		system, boundary = assembleWorkerSystem(staticPart, dynamicTail, def, false)
 	}
-	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
-	dynamicTail += frameLessonsBlock(w.lessonsBlock)
-	if w.wantConstraints() {
-		dynamicTail += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
-	}
-	// intent block → launch instruction in the system tail; intent-anchored assets
-	// carry target-influenced fields (PageTitle, Description, etc.) and go into
-	// the launch user message inside workerEnv's data envelope (#124).
-	dynamicTail += renderIntentTask(intent)
-	if as != nil {
-		if ids := intentAssetIDs(intent); len(ids) > 0 {
-			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
-				if block := renderWorkerIntentAssets(assets, workerEnv); block != "" {
-					if strings.TrimSpace(overview) == "" {
-						overview = workerEnv.intro() + block
-					} else {
-						overview += block
-					}
-				}
-				// The assets this intent explicitly targets → automatically join the task's
-				// test scope (same conservative granularity as insertAssets). upsertTaskScope's
-				// ON CONFLICT DO NOTHING + the uq_task_scope unique index guarantee no
-				// duplicate additions; reruns/retries are idempotent no-ops as well.
-				// asset_ids can trace back to target content, so these auto rows count
-				// toward coverage only under a declared domain or IP root (db.declaredScopeFilter);
-				// coverage scope, not enforced.
-				// When the asset-coverage feature is off, the test scope (denominator) is no
-				// longer accumulated. A failed flag read is treated as on, so an outage
-				// still writes, including for a task whose stored flag is off.
-				writeIntentAutoScope(as, taskID, assets, coverageEnabled)
-			}
-		}
-	}
-	if frontier := tsx.workerCoverageFrontierBlock(workerEnv); frontier != "" {
-		if strings.TrimSpace(overview) == "" {
-			overview = workerEnv.intro() + frontier
-		} else {
-			overview += frontier
-		}
-	}
-	dynamicTail += "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
-	system, boundary := assembleWorkerSystem(staticPart, dynamicTail, def, cachePrefixEnabled())
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget +
 	// decides the wrap-up prompt (see taskclock.go).
 	tc := taskClockFrom(ctx)
@@ -833,18 +1099,25 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		effBudget = seedCap
 	}
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, effBudget)
-	settle := wrapupSettlement("worker", []string{"Bash", "shell_open", "shell_send"})
+	// Tool-stability shim: keep Settlement.DisabledTools nil so Norma never
+	// mutates the tool schemas mid-run (which would bust the cached Tools
+	// prefix). The settlement prompt is detected in the provider wrapper; the
+	// hook then denies command-execution tools while write-back tools stay open.
+	settle := wrapupSettlement("worker", nil)
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("worker", []string{"Bash", "shell_open", "shell_send"}, clamped)
+		settle = wrapupSettlementForTask("worker", nil, clamped)
 	}
+	var settling atomic.Bool
+	guardedProvider := wrapSettlementGuardProvider(w.prov, &settling, settle)
 	opts := agentcore.Options{
-		Provider:        w.prov,
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
-		Tools:           withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert),
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
+		Provider:           guardedProvider,
+		SystemPrompt:       system,
+		DynamicBoundary:    boundary,
+		SystemReminderFunc: systemReminderFunc,
+		Tools:              withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert),
+		DeferredTools:      def.Deferred,
+		UnlockSet:          def.Unlock,
+		PermissionMode:     permission.ModeBypass,
 		// WebFetch (added to Tools above) goes through the recording proxy, so its
 		// HTTP is recorded just like curl; loading the proxy CA lets MITM-re-signed
 		// HTTPS certs [verify normally] (rather than disabling verification). Direct
@@ -871,8 +1144,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// until the deadline) so this run naturally enters wrap-up when the task hits its
 		// deadline (see taskclock.go).
 		MaxDuration: maxDur,
-		// Hitting the budget (turns OR duration) → the SDK runs a wrap-up round (with
-		// Bash hidden) to write back what's identified, avoiding unfinished tails.
+		// Hitting the budget (turns OR duration) → the SDK runs a wrap-up round to
+		// write back what's identified, avoiding unfinished tails. DisabledTools is
+		// intentionally nil: guardedProvider + settlementToolBlockHook enforce the
+		// no-probing guardrail without mutating the Tools schema mid-run.
 		// When clamped (by the task deadline), use PromptByReason: timeout = task
 		// deadline → task-timeout prompt; turns = the turn budget ran out inside the
 		// clamped window → fall back to the per-run prompt. Non-clamped stays pure per-run.
@@ -893,6 +1168,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		opts.Hooks = hooks
 	}
 	opts.Hooks = SpillHooks(opts.Hooks, opts.ToolOutputDir)
+	opts.Hooks = settlementToolBlockHook{inner: opts.Hooks, settling: &settling}
 	// The session id is the provider-side identity (session header, usage metering)
 	// with or without persistence; Norma only puts it on ctx when it writes a transcript.
 	opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
@@ -902,27 +1178,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	intentID := intent.ID
 	emitWrap := func(r db.Activity) {
+		r.NodeID, r.Worker = &intentID, name
 		if r.Kind == "result" {
-			r = attachDebriefMetadata(ctx, taskID, w.findingRecorder, r)
+			r = attachDebriefMetadata(ctx, taskID, w.findingRecorder, r, ts)
 		}
 		if emit != nil {
-			r.NodeID, r.Worker = &intentID, name
 			emit(r)
 		}
 	}
-	// The intent / launch instruction / intent-anchored assets were already delivered
-	// with the system prompt (see the sysBody assembly above). This launch user message
-	// carries only the [global situation overview] — degradable big-picture info, safe
-	// to compact away. In the rare case the overview marshals to empty, fall back to a
-	// launch sentence so the first turn isn't an empty user message.
-	input := overview
-	if strings.TrimSpace(input) == "" {
-		input = "Start executing the intent claimed in system: do only it, produce only facts, assets, findings, stop when done."
-	}
-	if limits := workerRunLimitsLine(ctx, maxDur, opts.MaxTurns); limits != "" {
-		input += "\n\n" + limits
-	}
-
 	// Experimental: when on, noa takes over context compression (archives persist under <workDir>/noa/<SessionID>).
 	noaSession := WorkerSessionID(ts.ID(), intent.ID)
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
@@ -934,6 +1197,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// being re-run. The transcript ID is deterministic per intent, so if a prior
 	// session exists the worker continues from where it left off instead of
 	// restarting from scratch.
+	resumed := false
 	alreadyRecorded := false
 	if w.tx != nil {
 		// A corrupt or unreadable transcript stops the run before any model or tool
@@ -943,17 +1207,90 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			return "", tsx.Writes(), err
 		}
 		alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
-		if len(s.Messages()) > 0 && message == "" {
-			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
-			input = "Continue."
-		} else if len(s.Messages()) > 0 {
+		if len(s.Messages()) > 0 {
+			resumed = true
 			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
 		}
+	}
+
+	// Auto-scope for the intent's target assets is idempotent and must still run
+	// on resume; the launch overview/task brief is discarded there (the resumed
+	// input is "Continue." or the new human message), so skip building it.
+	var intentAssets []*db.Asset
+	if as != nil {
+		if ids := intentAssetIDs(intent); len(ids) > 0 {
+			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
+				intentAssets = assets
+				// The assets this intent explicitly targets → automatically join the task's
+				// test scope (same conservative granularity as insertAssets). upsertTaskScope's
+				// ON CONFLICT DO NOTHING + the uq_task_scope unique index guarantee no
+				// duplicate additions; reruns/retries are idempotent no-ops as well.
+				// asset_ids can trace back to target content, so these auto rows count
+				// toward coverage only under a declared domain or IP root (db.declaredScopeFilter);
+				// coverage scope, not enforced.
+				// When the asset-coverage feature is off, the test scope (denominator) is no
+				// longer accumulated. A failed flag read is treated as on, so an outage
+				// still writes, including for a task whose stored flag is off.
+				writeIntentAutoScope(as, taskID, assets, coverageEnabled)
+			}
+		}
+	}
+	workerEnv := newDataEnvelope()
+	var overview string
+	if !resumed {
+		if workerFullOverviewEnabled() {
+			overview = renderWorkerGraphOverview(tsx.graphOverviewDataFor(ctx, false), workerEnv)
+		} else {
+			overview = renderWorkerIntentProjection(tsx.buildWorkerIntentProjection(ctx, intent), workerEnv)
+		}
+		overview += workerEnv.wrap("intent_references", tsx.renderIntentReferences(ctx, intent.ID))
+		if brief := renderWorkerTaskBrief(tsx.taskBriefData(ctx), workerEnv); brief != "" {
+			if strings.TrimSpace(overview) == "" {
+				overview = workerEnv.intro() + brief
+			} else {
+				overview += brief
+			}
+		}
+		if len(intentAssets) > 0 {
+			// Intent-anchored assets carry target-influenced fields (PageTitle, Description,
+			// etc.) and go into the launch user message inside workerEnv's data envelope (#124).
+			if block := renderWorkerIntentAssets(intentAssets, workerEnv); block != "" {
+				if strings.TrimSpace(overview) == "" {
+					overview = workerEnv.intro() + block
+				} else {
+					overview += block
+				}
+			}
+		}
+		if frontier := tsx.workerCoverageFrontierBlock(workerEnv); frontier != "" {
+			if strings.TrimSpace(overview) == "" {
+				overview = workerEnv.intro() + frontier
+			} else {
+				overview += frontier
+			}
+		}
+	}
+
+	// The intent / launch instruction / intent-anchored assets are delivered with
+	// the system reminder or system prompt (see the assembly above). This launch
+	// user message carries only the [global situation overview] — degradable
+	// big-picture info, safe to compact away. In the rare case the overview
+	// marshals to empty, fall back to a launch sentence so the first turn isn't an
+	// empty user message.
+	input := overview
+	if strings.TrimSpace(input) == "" {
+		input = "Start executing the claimed intent: do only it, produce only facts, assets, findings, stop when done."
+	}
+	if limits := workerRunLimitsLine(ctx, maxDur, opts.MaxTurns); limits != "" {
+		input += "\n\n" + limits
+	}
+	if resumed && message == "" {
+		input = "Continue."
 	}
 	if message != "" {
 		if alreadyRecorded {
 			input = "Continue executing the new intent entered in the previous human conversation. Do not repeat actions already completed."
-		} else if len(s.Messages()) > 0 {
+		} else if resumed {
 			input = workerChatMarker(requestID) + "\n[New intent entered via human conversation]\n" + message +
 				"\n\nExecute this human input immediately; after completing it, decide from the context whether the original task needs to continue."
 		} else {

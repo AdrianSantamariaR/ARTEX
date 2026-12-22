@@ -11,6 +11,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // Scheduler drives P3 triggers: on each tick it fires due interval triggers and
@@ -341,15 +342,15 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		}
 		// A failed finding write has no committed finding to report. Keep other
 		// tool-error triggers available for user-defined automation.
-		if e.ToolIsErr && e.Tool == "report_finding" {
+		if e.ToolIsErr && calledTool(e) == "report_finding" {
 			continue
 		}
 		msgCtx := toolCallTriggerContext(e)
 		for _, tr := range activatedTriggers(want, e, func(tr *db.AgentTrigger) *time.Time { return tr.ToolCallEnabledAt }) {
-			if !containsFold(tr.ToolNames, e.Tool) {
+			if !toolCallMatches(tr.ToolNames, e) {
 				continue
 			}
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Tool trigger · %s · task#%d", calledTool(e), e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
@@ -422,4 +423,19 @@ func (sc *Scheduler) saveFiredSet(key string, set map[int64]bool) {
 	if err := sc.pg.SetSchedState(key, string(b)); err != nil {
 		log.Printf("[scheduler] save %s failed: %v", key, err)
 	}
+}
+
+// calledTool returns the tool that ran: a deferred or MCP tool is recorded under
+// ExecuteExtraTool, with its own name in the input.
+func calledTool(e db.TaskEvent) string {
+	if inner, _, ok := intercept.UnwrapExtraTool(e.Tool, []byte(e.ToolInput)); ok {
+		return inner
+	}
+	return e.Tool
+}
+
+// toolCallMatches reports whether a trigger on names covers the call e, by the
+// recorded name or by the tool that ran.
+func toolCallMatches(names []string, e db.TaskEvent) bool {
+	return containsFold(names, e.Tool) || containsFold(names, calledTool(e))
 }

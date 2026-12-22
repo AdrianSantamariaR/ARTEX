@@ -135,6 +135,94 @@ func TestAssembleWorkerSystemFlagOffAndOnByteExact(t *testing.T) {
 	}
 }
 
+func TestWorkerStaticSystemSharedAcrossSiblingsAndReminderCarriesMandate(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		caCert      string
+		globalNames []string
+		guidance    string
+	}{
+		{name: "no_deferred_no_traffic", caCert: "", globalNames: nil, guidance: ""},
+		{name: "with_deferred_and_traffic", caCert: "/ca.pem", globalNames: []string{"mcp__zap__scan", "mcp__burp__send"}, guidance: "\n\n[Finding guidance]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def := DeferredInfo{
+				GlobalNames:              tc.globalNames,
+				FindingGuidance:          tc.guidance,
+				SkillIndex:               "\n\n**Skills**",
+				DNSLogGuidance:           "\n\n[DNSLog]",
+				SSRFVerificationGuidance: "\n\n[SSRF]",
+			}
+			staticSys := workerStaticSystem("127.0.0.1:8788", tc.caCert, "/data", nil, false)
+			if got := workerStaticSystem("127.0.0.1:8788", tc.caCert, "/data", nil, false); got != staticSys {
+				t.Fatalf("task-static system is not deterministic")
+			}
+			for _, volatile := range []string{"/data/tasks/", "probe auth", "Intent id:", "Start executing the intent above:"} {
+				if strings.Contains(staticSys, volatile) {
+					t.Errorf("task-static system contains volatile %q", volatile)
+				}
+			}
+			if tc.caCert != "" && !strings.Contains(staticSys, "traffic_search") {
+				t.Errorf("recording worker static system missing traffic tools block")
+			}
+			if tc.caCert == "" && strings.Contains(staticSys, "traffic_search") {
+				t.Errorf("non-recording worker static system unexpectedly has traffic tools block")
+			}
+			if !strings.Contains(staticSys, "DEBRIEF") {
+				t.Errorf("worker static system missing debrief block")
+			}
+
+			sys1, b1 := assembleWorkerStaticSystem(staticSys, def, "")
+			sys2, b2 := assembleWorkerStaticSystem(staticSys, def, "")
+			if b1 != b2 || !slices.Equal(sys1, sys2) {
+				t.Fatalf("sibling static systems differ: boundary %d/%d", b1, b2)
+			}
+			if b1 != len(sys1) {
+				t.Fatalf("DynamicBoundary=%d, want len(system)=%d so the whole static prompt is cached", b1, len(sys1))
+			}
+			joined := strings.Join(sys1, "\n\n")
+			for _, want := range []string{"[DNSLog]", "[SSRF]", "**Skills**"} {
+				if !strings.Contains(joined, want) {
+					t.Errorf("cached static prefix missing %q", want)
+				}
+			}
+			if tc.guidance != "" && !strings.Contains(joined, tc.guidance) {
+				t.Errorf("cached static prefix missing finding guidance")
+			}
+			if len(tc.globalNames) > 0 {
+				if !strings.Contains(sys1[len(sys1)-1], "<available-deferred-tools>") || !strings.Contains(sys1[len(sys1)-1], "mcp__zap__scan") {
+					t.Errorf("deferred tools block missing from cached static prefix")
+				}
+			}
+
+			sysL, bL := assembleWorkerStaticSystem(staticSys, def, "- lesson one")
+			if bL != b1 {
+				t.Fatalf("lessons changed DynamicBoundary from %d to %d", b1, bL)
+			}
+			if len(sysL) != len(sys1)+1 {
+				t.Fatalf("lessons shape: len=%d, want %d", len(sysL), len(sys1)+1)
+			}
+			if !slices.Equal(sysL[:bL], sys1[:b1]) {
+				t.Fatalf("lessons leaked into cached static prefix")
+			}
+			if !strings.Contains(sysL[bL], "- lesson one") {
+				t.Fatalf("lessons segment missing lesson text: %q", sysL[bL])
+			}
+
+			rem1 := workerIntentReminder("/data/tasks/1/i10", &db.Node{ID: 10, Payload: json.RawMessage(`{"summary":"probe auth"}`)})
+			rem2 := workerIntentReminder("/data/tasks/1/i20", &db.Node{ID: 20, Payload: json.RawMessage(`{"summary":"probe billing"}`)})
+			if rem1 == rem2 {
+				t.Fatalf("intent reminders should differ per sibling worker")
+			}
+			for _, want := range []string{"/data/tasks/1/i10", "probe auth", "Intent id: 10", "Intermediate artifact output rules", "Start executing the intent above:"} {
+				if !strings.Contains(rem1, want) {
+					t.Errorf("intent reminder missing %q", want)
+				}
+			}
+		})
+	}
+}
+
 func TestCachePrefixEnabledDefaultsOnWithOptOut(t *testing.T) {
 	for _, tc := range []struct {
 		val  string
@@ -241,25 +329,28 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 		t.Fatalf("expected flag-off worker system[0] to differ because runDir/intent are inside it")
 	}
 
-	// 2. Flag ON (default when unset): static prefix identical across sibling workers, dynamic differs,
-	// visible text byte-identical, tools unchanged, deferred block inside dynamic,
-	// norma's appended untrusted-output note preserved as System[2].
+	// 2. Flag ON (default when unset): the system prompt is 100% task-static and
+	// identical across sibling workers (including deferred guidance and the
+	// deferred-tools block, with DynamicBoundary=2 covering System[0..1]); the
+	// per-intent mandate (run dir, intent payload, start instruction) rides in
+	// Norma's prepended <system-reminder> user message instead. Norma's fixed
+	// untrusted-output note remains System[2].
 	t.Setenv(CachePrefixEnv, "")
 	req1On := runWorker(intent1, "")
 	req2On := runWorker(intent2, "")
 
-	if req1On.DynamicBoundary != 1 || req2On.DynamicBoundary != 1 || len(req1On.System) != 3 || len(req2On.System) != 3 {
-		t.Fatalf("flag on shape: w1=(%d,%d) w2=(%d,%d), want (1,3)",
+	if req1On.DynamicBoundary != 2 || req2On.DynamicBoundary != 2 || len(req1On.System) != 3 || len(req2On.System) != 3 {
+		t.Fatalf("flag on shape: w1=(%d,%d) w2=(%d,%d), want (2,3)",
 			req1On.DynamicBoundary, len(req1On.System), req2On.DynamicBoundary, len(req2On.System))
 	}
 	if req1On.System[2] != req1Off.System[2] || req2On.System[2] != req2Off.System[2] {
 		t.Fatalf("norma untrusted-output note segment changed under ARTEX_CACHE_PREFIX=1")
 	}
-	if req1On.System[0] != req2On.System[0] {
-		t.Fatalf("flag on static prefix differs between sibling workers")
+	if req1On.System[0] != req2On.System[0] || req1On.System[1] != req2On.System[1] {
+		t.Fatalf("flag on task-static prefix differs between sibling workers")
 	}
-	if req1On.System[1] == req2On.System[1] {
-		t.Fatalf("flag on dynamic suffix should differ between sibling workers")
+	if !strings.Contains(req1On.System[1], "<available-deferred-tools>") || !strings.Contains(req1On.System[1], "mcp__demo__scanner") {
+		t.Fatalf("deferred tools block missing from cached static prefix: %q", req1On.System[1])
 	}
 
 	runDir1 := filepath.Join(workDir, "tasks", fmt.Sprint(task.ID), fmt.Sprintf("i%d", intent1.ID))
@@ -274,18 +365,35 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 		{"worker1", req1On, runDir1, "inspect alpha auth", dom1},
 		{"worker2", req2On, runDir2, "inspect beta checkout", dom2},
 	} {
-		for _, needle := range []string{pair.runDir, pair.intent, "stay within test scope", "Start executing the intent above:", "<available-deferred-tools>", "mcp__demo__scanner"} {
-			if !strings.Contains(pair.req.System[1], needle) {
-				t.Errorf("%s dynamic segment missing %q", pair.name, needle)
+		if len(pair.req.Messages) == 0 {
+			t.Fatalf("%s has no messages", pair.name)
+		}
+		reminder := pair.req.Messages[0].Text()
+		if !strings.Contains(reminder, "<system-reminder>") || !strings.Contains(reminder, "Today's date is") {
+			t.Errorf("%s first message is not Norma's system-reminder: %q", pair.name, reminder)
+		}
+		for _, needle := range []string{pair.runDir, pair.intent, "Intent id:", "Start executing the intent above:", "Intermediate artifact output rules"} {
+			if !strings.Contains(reminder, needle) {
+				t.Errorf("%s system-reminder missing %q", pair.name, needle)
 			}
-			if strings.Contains(pair.req.System[0], needle) {
-				t.Errorf("%s static segment unexpectedly contains %q", pair.name, needle)
+			for i, seg := range pair.req.System {
+				if strings.Contains(seg, needle) {
+					t.Errorf("%s System[%d] unexpectedly contains per-intent %q", pair.name, i, needle)
+				}
 			}
 		}
+		if !strings.Contains(pair.req.System[0], "stay within test scope") {
+			t.Errorf("%s task-static constraint missing from cached system prefix", pair.name)
+		}
 		// Intent assets moved to the framed launch user message (#124 P4.3) so target-controlled
-		// fields never appear unframed in the worker system prompt.
-		if strings.Contains(pair.req.System[0], pair.domain) || strings.Contains(pair.req.System[1], pair.domain) {
-			t.Errorf("%s system prompt unexpectedly contains target asset domain %q", pair.name, pair.domain)
+		// fields never appear in the worker system prompt or per-intent reminder.
+		for i, seg := range pair.req.System {
+			if strings.Contains(seg, pair.domain) {
+				t.Errorf("%s System[%d] unexpectedly contains target asset domain %q", pair.name, i, pair.domain)
+			}
+		}
+		if strings.Contains(reminder, pair.domain) {
+			t.Errorf("%s system-reminder unexpectedly contains target asset domain %q", pair.name, pair.domain)
 		}
 		rawMsgs, _ := json.Marshal(pair.req.Messages)
 		userMsg := string(rawMsgs)
@@ -293,24 +401,32 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 			t.Errorf("%s launch user message missing framed intent_assets for %q", pair.name, pair.domain)
 		}
 	}
-
-	if strings.Join(req1On.System, "\n\n") != strings.Join(req1Off.System, "\n\n") {
-		t.Fatalf("worker 1 visible prompt changed under ARTEX_CACHE_PREFIX=1")
-	}
-	if strings.Join(req2On.System, "\n\n") != strings.Join(req2Off.System, "\n\n") {
-		t.Fatalf("worker 2 visible prompt changed under ARTEX_CACHE_PREFIX=1")
+	if req1On.Messages[0].Text() == req2On.Messages[0].Text() {
+		t.Fatalf("per-intent system-reminders should differ between sibling workers")
 	}
 
-	// With RSI lessons enabled (framed with a per-run random nonce), lessons stay in
-	// System[1] so System[0] remains byte-identical across sibling workers.
+	// With RSI lessons enabled (framed with a per-run random nonce), lessons stay
+	// AFTER the cached boundary so System[0..1] remain byte-identical across
+	// sibling workers.
 	const sampleLessons = "- [positive, 1 evidence] sqli: verified"
 	req1Lessons := runWorker(intent1, sampleLessons)
 	req2Lessons := runWorker(intent2, sampleLessons)
-	if req1Lessons.System[0] != req1On.System[0] || req2Lessons.System[0] != req1On.System[0] {
-		t.Fatalf("lessons block leaked into static prefix")
+	if req1Lessons.DynamicBoundary != 2 || req2Lessons.DynamicBoundary != 2 || len(req1Lessons.System) != 4 || len(req2Lessons.System) != 4 {
+		t.Fatalf("lessons shape: w1=(%d,%d) w2=(%d,%d), want (2,4)",
+			req1Lessons.DynamicBoundary, len(req1Lessons.System), req2Lessons.DynamicBoundary, len(req2Lessons.System))
 	}
-	if !strings.Contains(req1Lessons.System[1], sampleLessons) || !strings.Contains(req2Lessons.System[1], sampleLessons) {
-		t.Fatalf("lessons block missing from dynamic segment")
+	if req1Lessons.System[0] != req1On.System[0] || req1Lessons.System[1] != req1On.System[1] ||
+		req2Lessons.System[0] != req1On.System[0] || req2Lessons.System[1] != req1On.System[1] {
+		t.Fatalf("lessons block leaked into cached static prefix")
+	}
+	if !strings.Contains(req1Lessons.System[2], sampleLessons) || !strings.Contains(req2Lessons.System[2], sampleLessons) {
+		t.Fatalf("lessons block missing after the cached boundary")
+	}
+	if strings.Contains(req1Lessons.System[0]+req1Lessons.System[1], sampleLessons) {
+		t.Fatalf("lessons block unexpectedly inside cached static prefix")
+	}
+	if req1Lessons.System[3] != req1On.System[2] {
+		t.Fatalf("norma untrusted-output note moved when lessons are enabled")
 	}
 
 	toolsOffJSON, _ := json.Marshal(req1Off.Tools)

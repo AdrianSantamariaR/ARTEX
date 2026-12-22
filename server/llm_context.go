@@ -16,9 +16,10 @@ func (s *Server) pgLLMContextSummary(w http.ResponseWriter, r *http.Request) {
 	pg := s.m.PG()
 	if pg == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled":         llmrec.ContextTelemetryEnabled(),
-			"by_worker_model": []db.LLMContextGroupStat{},
-			"top_tasks":       []db.LLMContextTaskStat{},
+			"enabled":                 llmrec.ContextTelemetryEnabled(),
+			"by_worker_model":         []db.LLMContextGroupStat{},
+			"by_worker_profile_model": []db.LLMContextProfileStat{},
+			"top_tasks":               []db.LLMContextTaskStat{},
 		})
 		return
 	}
@@ -33,8 +34,9 @@ func (s *Server) pgLLMContextSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":         llmrec.ContextTelemetryEnabled(),
-		"by_worker_model": summary.ByWorkerModel,
-		"top_tasks":       summary.TopTasks,
+		"enabled":                 llmrec.ContextTelemetryEnabled(),
+		"by_worker_model":         summary.ByWorkerModel,
+		"by_worker_profile_model": summary.ByWorkerProfileModel,
+		"top_tasks":               summary.TopTasks,
 	})
 }

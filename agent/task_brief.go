@@ -25,11 +25,74 @@ type TaskBrief struct {
 	OpenHypotheses        []map[string]any        `json:"open_hypotheses"`
 	CapabilitiesHeld      []map[string]any        `json:"capabilities_held"`
 	CapabilitiesRequired  []map[string]any        `json:"capabilities_required"`
+	LedgerTotals          map[string]int          `json:"ledger_totals"` // size of the lists above shown only in part
 	LastFacts             []map[string]any        `json:"last_facts"`
 	LastFindings          []map[string]any        `json:"last_findings"`
+
+	// Omission counts keep display caps truthful without bloating the brief.
+	// All are omitempty so zero-valued briefs render identically to before.
+	// The hypothesis and capability lists report their size in LedgerTotals.
+	OmittedGoals   int `json:"omitted_goals,omitempty"`
+	OmittedIntents int `json:"omitted_intents,omitempty"`
 }
 
-const taskBriefRecentCap = 5
+const (
+	taskBriefRecentCap         = 5
+	taskBriefMaxGoals          = 15
+	taskBriefMaxIntents        = 20
+	taskBriefMaxOpenHypotheses = 15
+	taskBriefMaxCapabilities   = 15
+	taskBriefMaxFieldRunes     = 150
+)
+
+// taskBriefTruncateRunes UTF-8-safely caps s to max runes including the
+// trailing ellipsis. Unlike truncOutput it never appends a get_worker_output
+// hint, which is misleading for graph and task_brief fields.
+func taskBriefTruncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	if max == 1 {
+		return "…"
+	}
+	return string(r[:max-1]) + "…"
+}
+
+// taskBriefBoundEntries copies up to limit entries without mutating the caller's
+// slice or maps, truncating only the named string fields to taskBriefMaxFieldRunes.
+// It returns the copied entries and the number of omitted entries.
+func taskBriefBoundEntries(entries []map[string]any, limit int, fields ...string) ([]map[string]any, int) {
+	if limit < 0 {
+		limit = 0
+	}
+	kept := len(entries)
+	if kept > limit {
+		kept = limit
+	}
+	out := make([]map[string]any, 0, kept)
+	fieldSet := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		fieldSet[f] = struct{}{}
+	}
+	for _, src := range entries[:kept] {
+		dst := make(map[string]any, len(src))
+		for k, v := range src {
+			if _, ok := fieldSet[k]; ok {
+				if s, ok := v.(string); ok {
+					v = taskBriefTruncateRunes(s, taskBriefMaxFieldRunes)
+				}
+			}
+			dst[k] = v
+		}
+		out = append(out, dst)
+	}
+	omitted := len(entries) - kept
+	return out, omitted
+}
 
 func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 	brief := TaskBrief{
@@ -39,6 +102,7 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 		OpenHypotheses:        []map[string]any{},
 		CapabilitiesHeld:      []map[string]any{},
 		CapabilitiesRequired:  []map[string]any{},
+		LedgerTotals:          map[string]int{},
 		LastFacts:             []map[string]any{},
 		LastFindings:          []map[string]any{},
 	}
@@ -62,11 +126,8 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 		return brief
 	}
 
-	if goals, err := t.ts.ListByKind(db.KindGoal, 50); err == nil {
+	if goals, totalGoals, err := t.ts.ListOpenGoals(taskBriefMaxGoals); err == nil {
 		for _, g := range goals {
-			if g.State == "met" {
-				continue
-			}
 			var p map[string]any
 			_ = json.Unmarshal(g.Payload, &p)
 			txt, _ := p["text"].(string)
@@ -77,42 +138,49 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 			brief.ActiveGoals = append(brief.ActiveGoals, map[string]any{
 				"id":      g.ID,
 				"state":   g.State,
-				"summary": truncOutput(txt, 160),
+				"summary": taskBriefTruncateRunes(txt, taskBriefMaxFieldRunes),
 			})
+		}
+		if totalGoals > len(brief.ActiveGoals) {
+			brief.OmittedGoals = totalGoals - len(brief.ActiveGoals)
 		}
 	}
 
-	if intents, err := t.ts.ListByKind(db.KindIntent, 100); err == nil {
+	if intents, totalIntents, err := t.ts.NodesPage(db.NodeFilter{Kinds: []string{db.KindIntent}, States: []string{"open", "running", "paused"}}, 1, taskBriefMaxIntents); err == nil {
 		for _, in := range intents {
-			if in.State != "open" && in.State != "running" && in.State != "paused" {
-				continue
-			}
 			var p map[string]any
 			_ = json.Unmarshal(in.Payload, &p)
 			summ, _ := p["summary"].(string)
 			entry := map[string]any{
 				"id":      in.ID,
 				"state":   in.State,
-				"summary": truncOutput(strings.TrimSpace(summ), 160),
+				"summary": taskBriefTruncateRunes(strings.TrimSpace(summ), taskBriefMaxFieldRunes),
 			}
 			if in.Owner != "" {
-				entry["holder"] = in.Owner
+				entry["holder"] = taskBriefTruncateRunes(in.Owner, taskBriefMaxFieldRunes)
 			}
 			brief.OpenAndRunningIntents = append(brief.OpenAndRunningIntents, entry)
 		}
+		if totalIntents > len(intents) {
+			brief.OmittedIntents = totalIntents - len(intents)
+		}
 	}
 
-	if openHyp, _ := t.hypothesisOverview(); len(openHyp) > 0 {
-		brief.OpenHypotheses = openHyp
-	}
-	if heldCap, reqCap, _ := t.capabilityOverview(); len(heldCap) > 0 || len(reqCap) > 0 {
-		if len(heldCap) > 0 {
-			brief.CapabilitiesHeld = heldCap
+	put := func(key string, dst *[]map[string]any, list []map[string]any, limit int, fields ...string) {
+		if len(list) == 0 {
+			return
 		}
-		if len(reqCap) > 0 {
-			brief.CapabilitiesRequired = reqCap
+		shown, omitted := taskBriefBoundEntries(list, limit, fields...)
+		*dst = shown
+		if omitted > 0 {
+			brief.LedgerTotals[key] = len(list)
 		}
 	}
+	openHyp, _ := t.hypothesisOverview()
+	put("open_hypotheses", &brief.OpenHypotheses, openHyp, taskBriefMaxOpenHypotheses, "hypothesis", "direction")
+	heldCap, reqCap, _ := t.capabilityOverview()
+	put("capabilities_held", &brief.CapabilitiesHeld, heldCap, taskBriefMaxCapabilities, "holder", "verb", "object", "precondition", "evidence")
+	put("capabilities_required", &brief.CapabilitiesRequired, reqCap, taskBriefMaxCapabilities, "holder", "verb", "object", "precondition", "evidence")
 
 	if facts, err := t.ts.ListByKind(db.KindFact, 100); err == nil {
 		for _, f := range facts {
@@ -129,7 +197,7 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 			summ, _ := cf["summary"].(string)
 			entry := map[string]any{
 				"id":      f.ID,
-				"summary": truncOutput(strings.TrimSpace(summ), 160),
+				"summary": taskBriefTruncateRunes(strings.TrimSpace(summ), taskBriefMaxFieldRunes),
 			}
 			if outcome, ok := cf["outcome"]; ok {
 				entry["outcome"] = outcome
@@ -154,7 +222,7 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 			summ, _ := fp["summary"].(string)
 			brief.LastFindings = append(brief.LastFindings, map[string]any{
 				"id":      fd.ID,
-				"summary": truncOutput(strings.TrimSpace(summ), 160),
+				"summary": taskBriefTruncateRunes(strings.TrimSpace(summ), taskBriefMaxFieldRunes),
 			})
 		}
 	}
@@ -169,13 +237,20 @@ func renderWorkerTaskBrief(brief TaskBrief, env dataEnvelope) string {
 		"active_goals": brief.ActiveGoals,
 		"lease_status": brief.LeaseStatus,
 	}
+	if brief.OmittedGoals > 0 {
+		headerData["omitted_goals"] = brief.OmittedGoals
+	}
 	derivedData := map[string]any{
 		"open_and_running_intents": brief.OpenAndRunningIntents,
 		"open_hypotheses":          brief.OpenHypotheses,
 		"capabilities_held":        brief.CapabilitiesHeld,
 		"capabilities_required":    brief.CapabilitiesRequired,
+		"ledger_totals":            brief.LedgerTotals,
 		"last_facts":               brief.LastFacts,
 		"last_findings":            brief.LastFindings,
+	}
+	if brief.OmittedIntents > 0 {
+		derivedData["omitted_intents"] = brief.OmittedIntents
 	}
 	hb, err1 := json.Marshal(headerData)
 	dbBytes, err2 := json.Marshal(derivedData)

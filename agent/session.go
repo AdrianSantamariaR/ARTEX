@@ -27,6 +27,7 @@ func newSession(opts agentcore.Options) *agentcore.Session {
 		opts.DisableBackgroundTasks = true
 	}
 	opts.Hooks = wrapHookRefusalTracking(opts.Hooks)
+	installCacheAwareCompactor(&opts)
 	return agentcore.NewSession(opts)
 }
 

@@ -71,10 +71,11 @@ type failCall struct {
 // The count is per (tool, input, error) signature, so interleaved calls to
 // other tools do not hide the loop, and a later success on the same call
 // clears its count (the failure was intermittent, not deterministic).
-// Budget wrap-up refusals (WorkerBudgetWrapup) are never counted: once the
-// intent's budget is spent the hook refuses every non-write-back call with
-// the same message by design, and a resumed run gets a fresh budget meter,
-// so counting those refusals would pause the intent on its own wrap-up.
+// Budget wrap-up refusals (WorkerBudgetWrapup) and settlement tool-guard
+// refusals (settlementToolBlockedMsg) are never counted: once a wrap-up phase
+// starts the hooks refuse every command-execution call with the same message by
+// design, and a resumed run gets a fresh budget meter, so counting those
+// refusals would pause the intent on its own wrap-up.
 type failLoopDetector struct {
 	pending map[string]failCall // toolUseID -> call signature
 	fails   map[string]int      // tool+input+error signature -> failure count
@@ -105,11 +106,11 @@ func (d *failLoopDetector) onToolResult(toolUseID, output string, isError bool) 
 	if !ok {
 		return nil
 	}
-	if isError && strings.Contains(output, WorkerBudgetWrapup) {
-		// The harness's budget wrap-up refusal (hook-prepended
-		// "Blocked by hook: " + WorkerBudgetWrapup): the call never ran,
-		// so this is not a tool failure. It neither counts toward the
-		// threshold nor clears an existing count.
+	if isError && (strings.Contains(output, WorkerBudgetWrapup) || isSettlementToolBlockedResult(output)) {
+		// The harness's budget/settlement wrap-up refusal (hook-prepended
+		// "Blocked by hook: " + message): the call never ran, so this is
+		// not a tool failure. It neither counts toward the threshold nor
+		// clears an existing count.
 		return nil
 	}
 	if !isError {

@@ -98,9 +98,11 @@ func TestLLMContextMigration0009AndSummaryAggregation(t *testing.T) {
 	defer d.Close()
 
 	// 3. Seed deterministic rows across two workers and two tasks.
+	intent7 := int64(7)
 	seed := []LLMContext{
 		{
 			TaskID: "t-heavy", Worker: "worker", Model: "claude-sonnet", Profile: "main",
+			SessionID: "exp9-worker-i7", IntentID: &intent7, CallKind: "main", PrefixHash: "0123456789abcdef",
 			ToolCount: 15, MessageCount: 4,
 			SystemStaticBytes: 400, SystemDynamicBytes: 100, ToolsBytes: 200,
 			MessagesUserBytes: 200, MessagesAssistantBytes: 100, ToolResultBytes: 150,
@@ -128,6 +130,31 @@ func TestLLMContextMigration0009AndSummaryAggregation(t *testing.T) {
 		if err := d.InsertLLMContext(&seed[i]); err != nil {
 			t.Fatalf("InsertLLMContext[%d]: %v", i, err)
 		}
+	}
+
+	// Correlation columns persist; rows without them get the column defaults.
+	var gotSession, gotCallKind, gotPrefix string
+	var gotIntent *int64
+	if err := d.QueryRow(`
+SELECT session_id, intent_id, call_kind, prefix_hash
+FROM llm_context WHERE task_id='t-heavy' ORDER BY id LIMIT 1`).
+		Scan(&gotSession, &gotIntent, &gotCallKind, &gotPrefix); err != nil {
+		t.Fatalf("query correlation columns: %v", err)
+	}
+	if gotSession != "exp9-worker-i7" || gotIntent == nil || *gotIntent != 7 ||
+		gotCallKind != "main" || gotPrefix != "0123456789abcdef" {
+		t.Fatalf("correlation columns = (%q,%v,%q,%q), want (exp9-worker-i7,7,main,0123456789abcdef)",
+			gotSession, gotIntent, gotCallKind, gotPrefix)
+	}
+	if err := d.QueryRow(`
+SELECT session_id, intent_id, call_kind, prefix_hash
+FROM llm_context WHERE task_id='t-light' ORDER BY id LIMIT 1`).
+		Scan(&gotSession, &gotIntent, &gotCallKind, &gotPrefix); err != nil {
+		t.Fatalf("query default correlation columns: %v", err)
+	}
+	if gotSession != "" || gotIntent != nil || gotCallKind != "" || gotPrefix != "" {
+		t.Fatalf("default correlation columns = (%q,%v,%q,%q), want empty/nil",
+			gotSession, gotIntent, gotCallKind, gotPrefix)
 	}
 
 	summary, err := d.LLMContextSummary(LLMContextQuery{Days: 7, TopTasks: 10})
@@ -175,6 +202,156 @@ func TestLLMContextMigration0009AndSummaryAggregation(t *testing.T) {
 	}
 	if len(filtered.ByWorkerModel) != 1 || filtered.ByWorkerModel[0].Worker != "planner" || len(filtered.TopTasks) != 1 {
 		t.Fatalf("filtered summary = %+v", filtered)
+	}
+}
+
+func TestLLMContextSummaryProfileAndCallKindBreakdown(t *testing.T) {
+	dsn := scratchDSN(t, "ctx_profile_callkind")
+	d, err := Open(dsn)
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+
+	seed := []LLMContext{
+		// opencode/main: two turn-1 calls (message_count <= 2) plus a later turn.
+		{
+			TaskID: "t-prof", Worker: "worker", Profile: "opencode", Model: "deepseek-v4.1-flash",
+			CallKind: "main", PrefixHash: "aaaa000000000001",
+			ToolCount: 10, MessageCount: 1, LastMessageBytes: 1000,
+			InputTokens: 1000, OutputTokens: 100, CacheRead: 0, CacheWrite: 500, Status: "ok",
+		},
+		{
+			TaskID: "t-prof", Worker: "worker", Profile: "opencode", Model: "deepseek-v4.1-flash",
+			CallKind: "main", PrefixHash: "aaaa000000000001",
+			ToolCount: 10, MessageCount: 2, LastMessageBytes: 1200,
+			InputTokens: 1000, OutputTokens: 100, CacheRead: 600, CacheWrite: 0, Status: "ok",
+		},
+		{
+			TaskID: "t-prof", Worker: "worker", Profile: "opencode", Model: "deepseek-v4.1-flash",
+			CallKind: "main", PrefixHash: "bbbb000000000002",
+			ToolCount: 12, MessageCount: 5, LastMessageBytes: 1400,
+			InputTokens: 2000, OutputTokens: 100, CacheRead: 1500, CacheWrite: 0, Status: "ok",
+		},
+		// fireworks/main serves the same model name as opencode but must stay distinct.
+		{
+			TaskID: "t-prof", Worker: "worker", Profile: "fireworks", Model: "deepseek-v4.1-flash",
+			CallKind: "main", PrefixHash: "cccc000000000003",
+			ToolCount: 10, MessageCount: 3, LastMessageBytes: 800,
+			InputTokens: 1000, OutputTokens: 200, CacheRead: 400, CacheWrite: 100, Status: "ok",
+		},
+		// opencode/summary must stay distinct from main calls on the same profile/model.
+		{
+			TaskID: "t-prof", Worker: "worker", Profile: "opencode", Model: "deepseek-v4.1-flash",
+			CallKind: "summary", PrefixHash: "dddd000000000004",
+			ToolCount: 5, MessageCount: 1, LastMessageBytes: 400,
+			InputTokens: 500, OutputTokens: 50, CacheRead: 0, CacheWrite: 200, Status: "ok",
+		},
+		// Historical row with empty call_kind must fall back to "main".
+		{
+			TaskID: "t-prof", Worker: "worker", Profile: "legacy", Model: "deepseek-v4.1-flash",
+			CallKind: "", PrefixHash: "eeee000000000005",
+			ToolCount: 8, MessageCount: 4, LastMessageBytes: 600,
+			InputTokens: 800, OutputTokens: 80, CacheRead: 400, CacheWrite: 0, Status: "ok",
+		},
+		// Zero-message row must not be counted as a turn-1 startup call.
+		{
+			TaskID: "t-prof", Worker: "worker", Profile: "legacy", Model: "deepseek-v4.1-flash",
+			CallKind: "", PrefixHash: "eeee000000000005",
+			ToolCount: 8, MessageCount: 0, LastMessageBytes: 0,
+			InputTokens: 200, OutputTokens: 0, CacheRead: 0, CacheWrite: 0, Status: "error",
+		},
+	}
+	for i := range seed {
+		if err := d.InsertLLMContext(&seed[i]); err != nil {
+			t.Fatalf("InsertLLMContext[%d]: %v", i, err)
+		}
+	}
+
+	summary, err := d.LLMContextSummary(LLMContextQuery{Days: 1, TaskID: "t-prof", TopTasks: 5})
+	if err != nil {
+		t.Fatalf("LLMContextSummary: %v", err)
+	}
+	byKey := map[string]LLMContextProfileStat{}
+	for _, row := range summary.ByWorkerProfileModel {
+		key := row.Worker + "|" + row.Profile + "|" + row.Model + "|" + row.CallKind
+		byKey[key] = row
+	}
+	const (
+		opencodeMainKey    = "worker|opencode|deepseek-v4.1-flash|main"
+		fireworksMainKey   = "worker|fireworks|deepseek-v4.1-flash|main"
+		opencodeSummaryKey = "worker|opencode|deepseek-v4.1-flash|summary"
+		legacyMainKey      = "worker|legacy|deepseek-v4.1-flash|main"
+	)
+	if len(summary.ByWorkerProfileModel) != 4 || len(byKey) != 4 {
+		t.Fatalf("ByWorkerProfileModel rows = %+v, want 4 distinct rows", summary.ByWorkerProfileModel)
+	}
+
+	near := func(name string, got, want float64) {
+		t.Helper()
+		if math.Abs(got-want) > 1e-9 {
+			t.Errorf("%s = %.12f, want %.12f", name, got, want)
+		}
+	}
+
+	om := byKey[opencodeMainKey]
+	if om.Calls != 3 || om.InputTokensTotal != 4000 || om.OutputTokensTotal != 300 ||
+		om.CacheReadTotal != 2100 || om.CacheWriteTotal != 500 || om.UncachedInputTotal != 1900 ||
+		om.Turn1Calls != 2 || om.UniquePrefixes != 2 {
+		t.Fatalf("opencode/main stat = %+v", om)
+	}
+	near("opencode/main CacheReadRatio", om.CacheReadRatio, 2100.0/4000.0)
+	near("opencode/main Turn1CacheReadRatio", om.Turn1CacheReadRatio, 600.0/2000.0)
+	near("opencode/main AvgToolCount", om.AvgToolCount, 32.0/3.0)
+	near("opencode/main AvgMessageCount", om.AvgMessageCount, 8.0/3.0)
+	near("opencode/main AvgLastMessageBytes", om.AvgLastMessageBytes, 1200.0)
+
+	fm := byKey[fireworksMainKey]
+	if fm.Calls != 1 || fm.InputTokensTotal != 1000 || fm.OutputTokensTotal != 200 ||
+		fm.CacheReadTotal != 400 || fm.CacheWriteTotal != 100 || fm.UncachedInputTotal != 600 ||
+		fm.Turn1Calls != 0 || fm.UniquePrefixes != 1 {
+		t.Fatalf("fireworks/main stat = %+v", fm)
+	}
+	near("fireworks/main CacheReadRatio", fm.CacheReadRatio, 0.4)
+	near("fireworks/main Turn1CacheReadRatio", fm.Turn1CacheReadRatio, 0.0)
+
+	os := byKey[opencodeSummaryKey]
+	if os.Calls != 1 || os.InputTokensTotal != 500 || os.OutputTokensTotal != 50 ||
+		os.CacheReadTotal != 0 || os.CacheWriteTotal != 200 || os.UncachedInputTotal != 500 ||
+		os.Turn1Calls != 0 || os.UniquePrefixes != 1 {
+		t.Fatalf("opencode/summary stat = %+v", os)
+	}
+	near("opencode/summary CacheReadRatio", os.CacheReadRatio, 0.0)
+	near("opencode/summary Turn1CacheReadRatio", os.Turn1CacheReadRatio, 0.0)
+
+	lg := byKey[legacyMainKey]
+	if lg.Calls != 2 || lg.InputTokensTotal != 1000 || lg.CacheReadTotal != 400 ||
+		lg.UncachedInputTotal != 600 || lg.Turn1Calls != 0 || lg.UniquePrefixes != 1 {
+		t.Fatalf("legacy/main fallback stat = %+v", lg)
+	}
+	near("legacy/main CacheReadRatio", lg.CacheReadRatio, 0.4)
+
+	// Backwards compatibility: ByWorkerModel and TopTasks still aggregate across
+	// profile and call_kind as before.
+	if len(summary.ByWorkerModel) != 1 {
+		t.Fatalf("ByWorkerModel = %+v, want 1 group", summary.ByWorkerModel)
+	}
+	wm := summary.ByWorkerModel[0]
+	if wm.Worker != "worker" || wm.Model != "deepseek-v4.1-flash" || wm.Calls != 7 ||
+		wm.InputTokensTotal != 6500 {
+		t.Fatalf("ByWorkerModel group = %+v", wm)
+	}
+	if len(summary.TopTasks) != 1 || summary.TopTasks[0].TaskID != "t-prof" || summary.TopTasks[0].Calls != 7 {
+		t.Fatalf("TopTasks = %+v", summary.TopTasks)
+	}
+
+	// Empty results must serialize as [] (non-nil), never null.
+	empty, err := d.LLMContextSummary(LLMContextQuery{Days: 1, TaskID: "no-such-task", TopTasks: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.ByWorkerProfileModel == nil || len(empty.ByWorkerProfileModel) != 0 {
+		t.Fatalf("empty ByWorkerProfileModel = %#v, want non-nil empty slice", empty.ByWorkerProfileModel)
 	}
 }
 

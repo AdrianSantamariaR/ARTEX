@@ -45,16 +45,35 @@ func enableNoa(opts *agentcore.Options, enabled func() bool, archiveRoot, sessio
 	if opts.Compaction != nil && opts.Compaction.ContextWindow > 0 {
 		window = opts.Compaction.ContextWindow
 	}
+	// noaadapter.Enable appends its static prompt to AppendSystemPrompt and sets
+	// DynamicBoundary = len(SystemPrompt) + len(AppendSystemPrompt). Move any
+	// volatile tail already sitting past DynamicBoundary (e.g. per-run nonce-
+	// framed RSI lessons) aside during Enable and re-append it past the updated
+	// boundary so NOA's static guidance is cached while volatile lessons stay
+	// outside the cache prefix and prefix_hash.
+	var volatileTail []string
+	origBoundary := opts.DynamicBoundary
+	if origBoundary > 0 && origBoundary < len(opts.SystemPrompt) {
+		volatileTail = append([]string(nil), opts.SystemPrompt[origBoundary:]...)
+		opts.SystemPrompt = append([]string(nil), opts.SystemPrompt[:origBoundary]...)
+	}
 	if err := noaEnable(opts, noaadapter.Options{
 		ArchiveBaseDir:    filepath.Join(archiveRoot, "noa"),
 		SessionID:         sessionID,
 		OnWarn:            onWarn,
 		ModelContextLimit: window,
 	}); err != nil {
+		if len(volatileTail) > 0 {
+			opts.SystemPrompt = append(opts.SystemPrompt, volatileTail...)
+			opts.DynamicBoundary = origBoundary
+		}
 		if onWarn != nil {
 			onWarn("failed to enable noa compression, falling back to built-in compaction: " + err.Error())
 		}
 		return
+	}
+	if len(volatileTail) > 0 {
+		opts.AppendSystemPrompt = append(opts.AppendSystemPrompt, volatileTail...)
 	}
 	// Compactor overrides Compaction, but agentcore warns on every run when both are
 	// set; clear it explicitly.

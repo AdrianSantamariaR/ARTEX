@@ -16,6 +16,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 // fakeProv is a scripted provider: script[i] is what the i-th call yields —
@@ -847,4 +848,183 @@ func TestLLMPoolCustomRoundTripperEOFHandling(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A session ID on the context makes rotation sticky: every Stream and Complete
+// turn of the same session picks the same member from an equal-rank group, so
+// the provider's KV prompt cache stays warm across turns.
+func TestSessionStickyRotationAcrossTurns(t *testing.T) {
+	a, b, c := okProv("a", "a"), okProv("b", "b"), okProv("c", "c")
+	p := New([]*Member{
+		member(1, "a", 5, a),
+		member(2, "b", 5, b),
+		member(3, "c", 5, c),
+	}, NewRegistry(nil, nil))
+
+	ctx := transcript.WithSessionID(context.Background(), "exp1-worker-i42")
+	first, err := drain(p.Stream(ctx, llm.CompletionRequest{}))
+	if err != nil {
+		t.Fatalf("first Stream: %v", err)
+	}
+	for turn := range 5 {
+		got, err := drain(p.Stream(ctx, llm.CompletionRequest{}))
+		if err != nil || got != first {
+			t.Fatalf("Stream turn %d picked %q (err=%v), want sticky %q", turn, got, err, first)
+		}
+		msg, _, _, err := p.Complete(ctx, llm.CompletionRequest{})
+		if err != nil || msg.Text() != first {
+			t.Fatalf("Complete turn %d picked %q (err=%v), want sticky %q", turn, msg.Text(), err, first)
+		}
+	}
+}
+
+// Sticky offsets still distribute distinct sessions across equal-rank members
+// rather than pinning every session to the same member.
+func TestSessionStickyRotationBalancesDistinctSessions(t *testing.T) {
+	a, b, c := okProv("a", "a"), okProv("b", "b"), okProv("c", "c")
+	p := New([]*Member{
+		member(1, "a", 5, a),
+		member(2, "b", 5, b),
+		member(3, "c", 5, c),
+	}, NewRegistry(nil, nil))
+
+	first := map[string]int{}
+	for i := 1; i <= 50; i++ {
+		ctx := transcript.WithSessionID(context.Background(), fmt.Sprintf("exp1-worker-i%d", i))
+		txt, err := drain(p.Stream(ctx, llm.CompletionRequest{}))
+		if err != nil {
+			t.Fatalf("session %d: %v", i, err)
+		}
+		first[txt]++
+	}
+	if first["a"] == 0 || first["b"] == 0 || first["c"] == 0 {
+		t.Fatalf("distinct sessions did not spread across equal-rank members: %v", first)
+	}
+	for name, n := range first {
+		if n > 40 {
+			t.Fatalf("member %s received %d/50 sessions — not balanced: %v", name, n, first)
+		}
+	}
+}
+
+// When the sticky member's breaker opens, the session fails over to the next
+// healthy member and stays sticky there.
+func TestSessionStickyRotationFailsOverOnOpenBreaker(t *testing.T) {
+	a, b, c := okProv("a", "a"), okProv("b", "b"), okProv("c", "c")
+	reg := NewRegistry(nil, nil)
+	p := New([]*Member{
+		member(1, "a", 5, a),
+		member(2, "b", 5, b),
+		member(3, "c", 5, c),
+	}, reg)
+
+	ctx := transcript.WithSessionID(context.Background(), "exp1-worker-i42")
+	sticky, err := drain(p.Stream(ctx, llm.CompletionRequest{}))
+	if err != nil {
+		t.Fatalf("initial Stream: %v", err)
+	}
+	ids := map[string]int64{"a": 1, "b": 2, "c": 3}
+	reg.Trip(ids[sticky], "402", true)
+
+	var next string
+	for turn := range 5 {
+		got, err := drain(p.Stream(ctx, llm.CompletionRequest{}))
+		if err != nil {
+			t.Fatalf("turn %d after trip: %v", turn, err)
+		}
+		if got == sticky {
+			t.Fatalf("turn %d still used tripped member %q", turn, sticky)
+		}
+		if next == "" {
+			next = got
+		} else if got != next {
+			t.Fatalf("turn %d picked %q, want sticky failover member %q", turn, got, next)
+		}
+		msg, _, _, err := p.Complete(ctx, llm.CompletionRequest{})
+		if err != nil || msg.Text() != next {
+			t.Fatalf("Complete turn %d picked %q (err=%v), want sticky failover member %q", turn, msg.Text(), err, next)
+		}
+	}
+}
+
+// Without a session ID on the context, equal-rank members keep their existing
+// round-robin rotation.
+func TestSessionlessRotationStillRoundRobins(t *testing.T) {
+	a, b := okProv("a", "a"), okProv("b", "b")
+	p := New([]*Member{
+		member(1, "a", 5, a),
+		member(2, "b", 5, b),
+	}, NewRegistry(nil, nil))
+
+	var order []string
+	for range 4 {
+		txt, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		order = append(order, txt)
+	}
+	for i, got := range order {
+		want := "a"
+		if i%2 == 1 {
+			want = "b"
+		}
+		if got != want {
+			t.Fatalf("order = %v, want alternating a/b", order)
+		}
+	}
+
+	// Complete shares the same round-robin counter as Stream.
+	for i := range 2 {
+		msg, _, _, err := p.Complete(context.Background(), llm.CompletionRequest{})
+		if err != nil {
+			t.Fatalf("Complete: %v", err)
+		}
+		if want := []string{"a", "b"}[i]; msg.Text() != want {
+			t.Fatalf("Complete turn %d picked %q, want %q", i, msg.Text(), want)
+		}
+	}
+}
+
+// A member that cools down, and later recovers, must only move its own sessions:
+// the others keep their member and with it their warm prompt cache.
+func TestSessionStickyCooldownMovesOnlyItsSessions(t *testing.T) {
+	const sessions = 600
+	reg := NewRegistry(nil, nil)
+	p := New([]*Member{
+		member(1, "a", 5, okProv("a", "a")),
+		member(2, "b", 5, okProv("b", "b")),
+		member(3, "c", 5, okProv("c", "c")),
+	}, reg)
+	first := func() []string {
+		out := make([]string, sessions)
+		for i := range out {
+			ctx := transcript.WithSessionID(context.Background(), fmt.Sprintf("exp1-worker-i%d", i))
+			out[i] = p.order(ctx, llm.CompletionRequest{})[0].Name
+		}
+		return out
+	}
+	before := first()
+	reg.Trip(2, "402", true)
+	during := first()
+	count, moved, took := map[string]int{}, 0, map[string]int{}
+	for i := range before {
+		count[before[i]]++
+		if before[i] == "b" {
+			took[during[i]]++
+		} else if during[i] != before[i] {
+			moved++
+		}
+	}
+	if moved != 0 {
+		t.Errorf("%d sessions of healthy members moved, want 0", moved)
+	}
+	for name, n := range count {
+		if n < sessions/4 || n > sessions*5/12 {
+			t.Errorf("member %s serves %d of %d sessions, want about a third", name, n, sessions)
+		}
+	}
+	if took["b"] != 0 || took["a"] < count["b"]/4 || took["c"] < count["b"]/4 {
+		t.Errorf("the sessions of the cooling member went to %v, want them spread over a and c", took)
+	}
 }

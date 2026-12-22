@@ -2,6 +2,7 @@ package guard
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -36,5 +37,78 @@ func TestRuleMatchDoesNotCallJudge(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("judge called %d times for calls a rule covered", calls)
+	}
+}
+
+// path_access owns its approval review: with no matching rule the guard must not
+// run the generic fallback judge before the tool, while explicit rules still apply.
+func TestPathAccessGuardSkipsGenericFallbackJudge(t *testing.T) {
+	ic := intercept.New(nil)
+	ic.SetRulesForTest(nil, "path_access")
+	calls := 0
+	ic.SetCompleter(func(context.Context, int64, string, string) (string, int64, error) {
+		calls++
+		return "", 0, nil
+	})
+	ic.SetReviewer(func(context.Context, int64, string, intercept.ReviewInput) (intercept.Decision, error) {
+		calls++
+		return intercept.Decision{Action: "ask", Message: "should not be called"}, nil
+	})
+	g := NewWithInterceptor(ic)
+	input := `{"path":"/srv/datasets","access":"read","reason":"dataset"}`
+	if block, msg := pre(g, context.Background(), "path_access", input); block {
+		t.Fatalf("path_access blocked by generic guard judge: %s", msg)
+	}
+	if calls != 0 {
+		t.Fatalf("generic fallback judge called %d times for path_access", calls)
+	}
+
+	denyIC := intercept.New(nil)
+	denyIC.SetRulesForTest([]db.InterceptRule{{
+		ID: 1, Name: "deny panel path", Enabled: true, Priority: 10,
+		MatchTarget: "tool_input", MatchType: "string", Action: "deny",
+		Pattern: "/data/panel", Message: "path blocked by explicit rule",
+	}}, "path_access")
+	denyIC.SetCompleter(func(context.Context, int64, string, string) (string, int64, error) {
+		calls++
+		return "", 0, nil
+	})
+	if block, msg := pre(NewWithInterceptor(denyIC), context.Background(), "path_access", `{"path":"/data/panel","access":"read","reason":"x"}`); !block || !strings.Contains(msg, "path blocked by explicit rule") {
+		t.Fatalf("explicit deny rule did not block path_access: block=%v msg=%q", block, msg)
+	}
+	if calls != 0 {
+		t.Fatalf("generic fallback judge called %d times with an explicit rule", calls)
+	}
+}
+
+// A platform tool that is deferred only to keep its schema out of the prompt is
+// reviewed as if it were called directly: no fallback judge unless it is enabled.
+// Custom and MCP tools behind the same wrapper still meet the judge.
+func TestDeferredPlatformToolSkipsFallbackJudge(t *testing.T) {
+	g := newGateDB(t)
+	g.judge("deny")
+	enabledOnly := func(tool string, enabled ...string) bool {
+		g.ic.SetRulesForTest(nil, enabled...)
+		block, _ := pre(NewWithInterceptor(g.ic), g.ctx(false, 0), "ExecuteExtraTool", `{"tool_name":"`+tool+`","params":{}}`)
+		return block
+	}
+	blocked := func(tool string, enabled ...string) bool {
+		return enabledOnly(tool, append([]string{"ExecuteExtraTool"}, enabled...)...)
+	}
+	for _, tool := range intercept.DeferredPlatformTools {
+		if blocked(tool) {
+			t.Errorf("%s met the fallback judge", tool)
+		}
+		if !blocked(tool, tool) {
+			t.Errorf("%s is enabled for review but the judge was skipped", tool)
+		}
+		if !enabledOnly(tool, tool) {
+			t.Errorf("%s is enabled for review, its wrapper is not, and the judge was skipped", tool)
+		}
+	}
+	for _, tool := range []string{"mcp__scan__run", "my_custom_tool", "Bash", "Knowledge_Lookup"} {
+		if !blocked(tool) {
+			t.Errorf("%s behind the wrapper skipped the judge", tool)
+		}
 	}
 }

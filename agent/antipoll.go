@@ -173,6 +173,8 @@ func platformToolResetsPoll(name string) bool {
 	switch name {
 	case "SearchExtraTools", "ask_operator", "record_fact", "record_coverage",
 		"Skill", "TodoWrite", "knowledge_lookup",
+		"ingest_android_surface", "ingest_bbot", "ingest_scan_output",
+		"search_all_worker_traces", "get_worker_trace",
 		"Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep",
 		"report_finding", "insert_assets", "report_planning_wait":
 		return true
