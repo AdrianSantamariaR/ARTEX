@@ -18,6 +18,25 @@ func TestNormalizeURLDropsDefaultPort(t *testing.T) {
 	}
 }
 
+func TestUpsertEndpointDefaultPortIsOneAsset(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	defer d.Close()
+	const host = "api.defaultport-endpoint.com"
+	defer d.Exec(`DELETE FROM assets WHERE root_domain = 'defaultport-endpoint.com'`) //nolint:errcheck
+
+	first, err := assets.UpsertEndpoint(UpsertEndpointReq{URL: "http://" + host + "/login", Method: "POST"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := assets.UpsertEndpoint(UpsertEndpointReq{URL: "http://" + host + ":80/login", Method: "POST"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Errorf("the same endpoint is two assets: %d and %d", first, second)
+	}
+}
+
 func TestUpsertHTTPServiceDefaultPortIsOneAsset(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	defer d.Close()
