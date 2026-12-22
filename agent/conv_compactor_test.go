@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -838,6 +839,11 @@ func TestFormatCacheAwareSummaryRejectsEmptyAndTruncated(t *testing.T) {
 	if !ok || got != "Summary:\nvalid body" {
 		t.Fatalf("formatCacheAwareSummary(valid) = (%q, %v), want (\"Summary:\\nvalid body\", true)", got, ok)
 	}
+	// A complete <summary> is usable even when the model never closed <analysis>.
+	got, ok = formatCacheAwareSummary("<analysis>notes\n<summary>valid body</summary>")
+	if !ok || got != "Summary:\nvalid body" {
+		t.Fatalf("formatCacheAwareSummary(unclosed analysis, complete summary) = (%q, %v), want (\"Summary:\\nvalid body\", true)", got, ok)
+	}
 }
 
 func TestCacheSafeSummarizerRejectsMaxTokensTruncationAndEmptyFallback(t *testing.T) {
@@ -1216,6 +1222,7 @@ func TestCacheAwareSummarizerSalvagesTruncatedFallback(t *testing.T) {
 		{"unclosed_summary_max_tokens", "<analysis>a</analysis><summary>Goal: map the API; found /admin", "max_tokens", "Goal: map the API; found /admin", true},
 		{"closed_summary_length", "<summary>complete body</summary>", "length", "complete body", true},
 		{"analysis_only_max_tokens", "<analysis>scanned host, found login form", "max_tokens", "scanned host, found login form", true},
+		{"summary_just_opened_max_tokens", "<analysis>scanned host, found login form</analysis>\n<summary>\n", "max_tokens", "scanned host, found login form", true},
 		{"empty_max_tokens", "<analysis>   ", "max_tokens", "", false},
 	}
 	for _, nonStreaming := range []bool{false, true} {
@@ -1249,5 +1256,37 @@ func TestCacheAwareSummarizerSalvagesTruncatedFallback(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A summary that hits the context window is an overflow: the fallback must drop
+// the oldest messages and retry instead of repeating the same request.
+func TestCacheAwareSummarizerRetriesShorterOnContextWindowStop(t *testing.T) {
+	for _, nonStreaming := range []bool{false, true} {
+		mode := "stream"
+		if nonStreaming {
+			mode = "complete"
+		}
+		t.Run(mode, func(t *testing.T) {
+			var oldest []bool // whether each request still carries the oldest message
+			prov := &stopReasonProvider{fn: func(req llm.CompletionRequest) (llm.Message, string, error) {
+				oldest = append(oldest, slices.ContainsFunc(req.Messages, func(m llm.Message) bool { return m.Text() == "user 0" }))
+				text, stop := "<summary>fits now</summary>", "end_turn"
+				if len(oldest) <= 2 { // the cache-safe fork, then the first fallback request
+					text, stop = "<summary>cut", "model_context_window_exceeded"
+				}
+				return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(text)}}, stop, nil
+			}}
+			snapProv := &prefixSnapshotProvider{}
+			snapProv.capture(context.Background(), llm.CompletionRequest{System: []string{"SYS"}, Tools: []llm.ToolSchema{{Name: "Bash"}}})
+			sum := newCacheSafeSummarizer(prov, snapProv, compaction.Config{MaxOutputTokens: 4096}, nonStreaming)
+			got, err := sum(context.Background(), convPlainConversation(10))
+			if err != nil || !strings.Contains(got, "fits now") {
+				t.Fatalf("summary = %q, err = %v", got, err)
+			}
+			if !slices.Equal(oldest, []bool{true, true, false}) {
+				t.Fatalf("requests carrying the oldest message = %v, want the third one to drop it", oldest)
+			}
+		})
 	}
 }

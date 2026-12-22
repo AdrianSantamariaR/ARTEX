@@ -56,6 +56,17 @@ var noTargetTools = strSet(
 	"traffic_search", "traffic_get", "traffic_blob", "traffic_messages", "diff_identity", "traffic_surface", "traffic_object_flow", "traffic_blind_diff", "traffic_ai_surface", "traffic_signals",
 )
 
+// DeferredPlatformTools are the platform's own worker tools that are deferred
+// only to keep their schema out of every request. They read and write the
+// platform's records and never open a connection, so being called through
+// ExecuteExtraTool instead of by name does not change how they are reviewed.
+var DeferredPlatformTools = []string{
+	"ingest_android_surface",
+	"ingest_bbot",
+	"ingest_scan_output",
+	"knowledge_lookup",
+}
+
 // ExtractTargets returns the network targets a tool call declares in its
 // input, normalised and without duplicates, in order of appearance.
 //

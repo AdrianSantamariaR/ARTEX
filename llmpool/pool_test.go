@@ -985,3 +985,46 @@ func TestSessionlessRotationStillRoundRobins(t *testing.T) {
 		}
 	}
 }
+
+// A member that cools down, and later recovers, must only move its own sessions:
+// the others keep their member and with it their warm prompt cache.
+func TestSessionStickyCooldownMovesOnlyItsSessions(t *testing.T) {
+	const sessions = 600
+	reg := NewRegistry(nil, nil)
+	p := New([]*Member{
+		member(1, "a", 5, okProv("a", "a")),
+		member(2, "b", 5, okProv("b", "b")),
+		member(3, "c", 5, okProv("c", "c")),
+	}, reg)
+	first := func() []string {
+		out := make([]string, sessions)
+		for i := range out {
+			ctx := transcript.WithSessionID(context.Background(), fmt.Sprintf("exp1-worker-i%d", i))
+			out[i] = p.order(ctx, llm.CompletionRequest{})[0].Name
+		}
+		return out
+	}
+	before := first()
+	reg.Trip(2, "402", true)
+	during := first()
+	count, moved, took := map[string]int{}, 0, map[string]int{}
+	for i := range before {
+		count[before[i]]++
+		if before[i] == "b" {
+			took[during[i]]++
+		} else if during[i] != before[i] {
+			moved++
+		}
+	}
+	if moved != 0 {
+		t.Errorf("%d sessions of healthy members moved, want 0", moved)
+	}
+	for name, n := range count {
+		if n < sessions/4 || n > sessions*5/12 {
+			t.Errorf("member %s serves %d of %d sessions, want about a third", name, n, sessions)
+		}
+	}
+	if took["b"] != 0 || took["a"] < count["b"]/4 || took["c"] < count["b"]/4 {
+		t.Errorf("the sessions of the cooling member went to %v, want them spread over a and c", took)
+	}
+}

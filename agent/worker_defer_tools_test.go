@@ -86,12 +86,12 @@ func TestDeferRareWorkerToolsNilUnlockAndCoreOnly(t *testing.T) {
 	def := DeferredInfo{Unlock: nil}
 	got := deferRareWorkerTools([]actool.CoreTool{
 		deferTestTool("ingest_scan_output"),
-		deferTestTool("get_worker_trace"),
+		deferTestTool("ingest_bbot"),
 	}, def)
 	if got.Unlock != nil {
 		t.Fatal("Unlock should remain nil so Norma seeds an all-unlocked set")
 	}
-	want := []string{"get_worker_trace", "ingest_scan_output"}
+	want := []string{"ingest_bbot", "ingest_scan_output"}
 	if !slices.Equal(got.Deferred, want) || !slices.Equal(got.GlobalNames, want) {
 		t.Fatalf("Deferred=%v GlobalNames=%v, want %v", got.Deferred, got.GlobalNames, want)
 	}
@@ -105,6 +105,9 @@ func TestDeferRareWorkerToolsNilUnlockAndCoreOnly(t *testing.T) {
 		deferTestTool("task_brief"),
 		deferTestTool("node_detail"),
 		deferTestTool("lease_status"),
+		// Workers call the trace tools often: a deferred schema costs an extra turn.
+		deferTestTool("get_worker_trace"),
+		deferTestTool("search_all_worker_traces"),
 	}
 	base := DeferredInfo{
 		Deferred:    []string{"mcp__existing__tool"},

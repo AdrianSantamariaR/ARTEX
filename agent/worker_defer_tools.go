@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -16,15 +17,10 @@ const DeferRareToolsEnv = "ARTEX_DEFER_RARE_TOOLS"
 
 // rareWorkerToolNames are the worker tools whose full JSON schemas are withheld
 // from every request unless the model discovers and invokes them on demand.
-// Core write-back/exploration tools are intentionally never listed here.
-var rareWorkerToolNames = []string{
-	"ingest_android_surface",
-	"ingest_bbot",
-	"ingest_scan_output",
-	"search_all_worker_traces",
-	"get_worker_trace",
-	"knowledge_lookup",
-}
+// Core write-back/exploration tools are intentionally never listed here, nor are
+// the worker trace tools: workers call them often enough that the discovery turn
+// would cost more than their schemas save.
+var rareWorkerToolNames = intercept.DeferredPlatformTools
 
 func deferRareToolsEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(DeferRareToolsEnv))) {

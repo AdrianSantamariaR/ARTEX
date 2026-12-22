@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"iter"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/sandbox"
+	"github.com/Autumn-27/norma/llm"
 )
 
 // ctxShellRunner is a SandboxRunner that hands the caller's context to fn so
@@ -401,4 +403,47 @@ func TestToolAvailabilityCacheBoundsSandboxEntries(t *testing.T) {
 	if entry, cached := toolAvailabilityCache.sandbox[newest]; !cached || entry.block != "refreshed" {
 		t.Fatalf("newest entry = %+v (cached=%v), want its refreshed block", entry, cached)
 	}
+}
+
+// The worker is told which tools its executor has in both prompt layouts. A
+// failed probe drops the block, so with the shared cache prefix it must stay out
+// of System, which has to be identical for every sibling.
+func TestWorkerPromptCarriesToolAvailability(t *testing.T) {
+	for _, prefix := range []string{"1", "0"} {
+		t.Run("ARTEX_CACHE_PREFIX="+prefix, func(t *testing.T) {
+			t.Setenv("ARTEX_CACHE_PREFIX", prefix)
+			resetToolAvailability()
+			t.Cleanup(func() { resetToolAvailability() })
+			fakeToolPATH(t, "ffuf")
+			f := newSessionFixture(t)
+			prov := &firstRequestProvider{}
+			if _, _, err := NewWorker(prov, "test-model", t.TempDir(), nil, 0, 1).Execute(t.Context(), "work#1", f.expID, nil, f.ts, f.intent, passHooks{}, nil, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			system, messages := strings.Join(prov.req.System, "\n\n"), ""
+			for _, m := range prov.req.Messages {
+				messages += m.Text() + "\n"
+			}
+			if got := strings.Count(system+messages, toolAvailabilityHeader); got != 1 {
+				t.Fatalf("the prompt carries the block %d times, want once", got)
+			}
+			if inSystem := strings.Contains(system, toolAvailabilityHeader); inSystem != (prefix == "0") {
+				t.Fatalf("block in System = %v with ARTEX_CACHE_PREFIX=%s", inSystem, prefix)
+			}
+		})
+	}
+}
+
+// firstRequestProvider keeps the first model request and ends the turn.
+type firstRequestProvider struct {
+	req  llm.CompletionRequest
+	seen bool
+	captureLaunchPromptProvider
+}
+
+func (p *firstRequestProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	if !p.seen {
+		p.req, p.seen = req, true
+	}
+	return p.captureLaunchPromptProvider.Stream(ctx, req)
 }

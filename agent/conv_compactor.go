@@ -309,16 +309,11 @@ var (
 
 // formatCacheAwareSummary mirrors Norma's formatCompactSummary while rejecting
 // empty or truncated outputs:
-//   - unclosed <analysis> or <summary> tags (truncated mid-generation) return ok=false;
+//   - an unclosed <analysis> or <summary> (truncated mid-generation) returns ok=false,
+//     unless a complete <summary> is present, which is usable on its own;
 //   - empty/whitespace <summary></summary> returns ok=false instead of bare "Summary:";
 //   - empty text after stripping <analysis> returns ok=false.
 func formatCacheAwareSummary(raw string) (string, bool) {
-	if strings.Contains(raw, "<analysis>") && !strings.Contains(raw, "</analysis>") {
-		return "", false
-	}
-	if strings.Contains(raw, "<summary>") && !strings.Contains(raw, "</summary>") {
-		return "", false
-	}
 	s := cacheAwareAnalysisRe.ReplaceAllString(raw, "")
 	if m := cacheAwareSummaryRe.FindStringSubmatch(s); m != nil {
 		body := strings.TrimSpace(m[1])
@@ -326,6 +321,8 @@ func formatCacheAwareSummary(raw string) (string, bool) {
 			return "", false
 		}
 		s = "Summary:\n" + body
+	} else if strings.Contains(s, "<analysis>") || strings.Contains(s, "<summary>") {
+		return "", false
 	}
 	s = cacheAwareBlankRe.ReplaceAllString(s, "\n\n")
 	s = strings.TrimSpace(s)
@@ -361,23 +358,36 @@ func isTruncatedSummaryStopReason(sr string) bool {
 // It prefers the <summary> body, else the <analysis> body, else the raw text,
 // and marks the result as truncated. ok=false when nothing usable remains.
 func salvageTruncatedSummary(raw string) (string, bool) {
-	body := raw
-	if i := strings.LastIndex(raw, "<summary>"); i >= 0 {
-		body = raw[i+len("<summary>"):]
-		if j := strings.Index(body, "</summary>"); j >= 0 {
-			body = body[:j]
+	// after returns the text that follows the tag at i, up to its closing tag.
+	after := func(i int, tag string) string {
+		if i < 0 {
+			return ""
 		}
-	} else if i := strings.Index(raw, "<analysis>"); i >= 0 {
-		body = raw[i+len("<analysis>"):]
-		if j := strings.Index(body, "</analysis>"); j >= 0 {
-			body = body[:j]
-		}
+		body, _, _ := strings.Cut(raw[i+len("<"+tag+">"):], "</"+tag+">")
+		return strings.TrimSpace(body)
 	}
-	body = strings.TrimSpace(body)
+	summary, analysis := strings.LastIndex(raw, "<summary>"), strings.Index(raw, "<analysis>")
+	body := after(summary, "summary")
+	if body == "" {
+		body = after(analysis, "analysis")
+	}
+	if summary < 0 && analysis < 0 {
+		body = strings.TrimSpace(raw)
+	}
 	if body == "" {
 		return "", false
 	}
 	return "<summary>\n" + body + "\n\n[Summary truncated at the output token limit.]\n</summary>", true
+}
+
+// rejectedSummaryStopError describes a rejected stop reason. A context-window
+// stop is worded as a context length overflow so that Norma's IsOverflow sees it
+// and the fallback retries without the oldest messages.
+func rejectedSummaryStopError(sr string) error {
+	if strings.EqualFold(strings.TrimSpace(sr), "model_context_window_exceeded") {
+		return errors.New("compaction fallback exceeded the context length: " + sr)
+	}
+	return errors.New("compaction fallback stopped with rejected reason: " + sr)
 }
 
 func isSummaryStreamTerminal(ev llm.StreamEvent) bool {
@@ -409,7 +419,7 @@ func (p *validatingSummaryProvider) Complete(ctx context.Context, req llm.Comple
 		}
 	}
 	if isRejectedSummaryStopReason(sr) {
-		return llm.Message{}, sr, usage, errors.New("compaction fallback stopped with rejected reason: " + sr)
+		return llm.Message{}, sr, usage, rejectedSummaryStopError(sr)
 	}
 	if _, valid := formatCacheAwareSummary(msg.Text()); !valid {
 		return llm.Message{}, sr, usage, errors.New("compaction fallback returned empty or malformed summary")
@@ -451,7 +461,7 @@ func (p *validatingSummaryProvider) Stream(ctx context.Context, req llm.Completi
 			}
 		}
 		if isRejectedSummaryStopReason(acc.StopReason) {
-			yield(llm.StreamEvent{}, errors.New("compaction fallback stopped with rejected reason: "+acc.StopReason))
+			yield(llm.StreamEvent{}, rejectedSummaryStopError(acc.StopReason))
 			return
 		}
 		if _, valid := formatCacheAwareSummary(msg.Text()); !valid {

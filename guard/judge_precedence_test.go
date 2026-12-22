@@ -80,3 +80,35 @@ func TestPathAccessGuardSkipsGenericFallbackJudge(t *testing.T) {
 		t.Fatalf("generic fallback judge called %d times with an explicit rule", calls)
 	}
 }
+
+// A platform tool that is deferred only to keep its schema out of the prompt is
+// reviewed as if it were called directly: no fallback judge unless it is enabled.
+// Custom and MCP tools behind the same wrapper still meet the judge.
+func TestDeferredPlatformToolSkipsFallbackJudge(t *testing.T) {
+	g := newGateDB(t)
+	g.judge("deny")
+	enabledOnly := func(tool string, enabled ...string) bool {
+		g.ic.SetRulesForTest(nil, enabled...)
+		block, _ := pre(NewWithInterceptor(g.ic), g.ctx(false, 0), "ExecuteExtraTool", `{"tool_name":"`+tool+`","params":{}}`)
+		return block
+	}
+	blocked := func(tool string, enabled ...string) bool {
+		return enabledOnly(tool, append([]string{"ExecuteExtraTool"}, enabled...)...)
+	}
+	for _, tool := range intercept.DeferredPlatformTools {
+		if blocked(tool) {
+			t.Errorf("%s met the fallback judge", tool)
+		}
+		if !blocked(tool, tool) {
+			t.Errorf("%s is enabled for review but the judge was skipped", tool)
+		}
+		if !enabledOnly(tool, tool) {
+			t.Errorf("%s is enabled for review, its wrapper is not, and the judge was skipped", tool)
+		}
+	}
+	for _, tool := range []string{"mcp__scan__run", "my_custom_tool", "Bash", "Knowledge_Lookup"} {
+		if !blocked(tool) {
+			t.Errorf("%s behind the wrapper skipped the judge", tool)
+		}
+	}
+}
