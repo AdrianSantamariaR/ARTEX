@@ -64,7 +64,8 @@ func TestWait(t *testing.T) {
 		t.Fatalf("snapshot after Wait = %+v, want rpm 2 and no in-flight slot", s)
 	}
 
-	// A wait past the context's end returns its error and still counts.
+	// A wait past the context's deadline returns DeadlineExceeded without
+	// accumulating token debt or counting an unsent request.
 	slow := New(Profile{Name: "test", RPS: 0.5, Burst: 1, MaxPerHost: 1, MaxGlobal: 1})
 	_ = slow.Wait(t.Context(), "b.example")
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
@@ -72,8 +73,25 @@ func TestWait(t *testing.T) {
 	if err := slow.Wait(ctx, "b.example"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("bounded Wait: %v, want DeadlineExceeded", err)
 	}
-	if s := slow.Snapshot(); len(s) != 1 || s[0].RPM != 2 {
-		t.Fatalf("snapshot after a timed-out Wait = %+v, want rpm 2", s)
+	if s := slow.Snapshot(); len(s) != 1 || s[0].RPM != 1 {
+		t.Fatalf("snapshot after a timed-out Wait = %+v, want rpm 1", s)
+	}
+
+	// Burst of rejected requests must not starve the host once load subsides.
+	burst := New(Profile{Name: "test", RPS: 20, Burst: 1, MaxPerHost: 1, MaxGlobal: 1})
+	if err := burst.Wait(t.Context(), "d.example"); err != nil {
+		t.Fatal(err)
+	}
+	for range 100 {
+		shortCtx, shortCancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		_ = burst.Wait(shortCtx, "d.example")
+		shortCancel()
+	}
+	// After 1 token refill (~50ms at 20 rps), a normal request must succeed promptly.
+	recoverCtx, recoverCancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer recoverCancel()
+	if err := burst.Wait(recoverCtx, "d.example"); err != nil {
+		t.Fatalf("host starved after rejected burst: %v", err)
 	}
 
 	// The package Wait uses the current profile.

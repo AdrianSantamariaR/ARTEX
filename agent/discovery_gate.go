@@ -207,7 +207,7 @@ func hasCompleteDiscoveryCoverageForClaim(ts *db.ExplorationStore, claimText str
 	claimHosts := extractDiscoveryClaimHosts(claimText)
 	if len(claimHosts) == 0 {
 		desc, goal, _ := ts.Root()
-		claimHosts = extractDiscoveryClaimHosts(desc + " " + goal)
+		claimHosts = extractDiscoveryClaimHosts(stripOutOfScopeLines(desc) + " " + stripOutOfScopeLines(goal))
 	}
 	if len(claimHosts) == 0 {
 		return true
@@ -231,6 +231,51 @@ func hasCompleteDiscoveryCoverageForClaim(ts *db.ExplorationStore, claimText str
 		}
 	}
 	return true
+}
+
+// stripOutOfScopeLines removes lines, inline RoE clauses (`Key OOS exclusions: ...`),
+// and indented/bulleted OOS blocks explicitly declaring Out-of-Scope hosts/products
+// so fallback host extraction from task description/goal never demands discovery
+// coverage on OOS hosts.
+func stripOutOfScopeLines(text string) string {
+	lines := strings.Split(text, "\n")
+	kept := make([]string, 0, len(lines))
+	inOOSBlock := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			inOOSBlock = false
+			kept = append(kept, line)
+			continue
+		}
+		clean := strings.TrimLeft(trimmed, "#*-•> \t")
+		low := strings.ToLower(clean)
+		if strings.HasPrefix(low, "out of scope") ||
+			strings.HasPrefix(low, "out-of-scope") ||
+			strings.HasPrefix(low, "oos:") ||
+			strings.HasPrefix(low, "oos ") ||
+			strings.HasPrefix(low, "excluded:") {
+			inOOSBlock = strings.HasSuffix(trimmed, ":")
+			continue
+		}
+		if inOOSBlock {
+			if strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "•") || strings.HasPrefix(line, "  ") || strings.HasPrefix(line, "\t") {
+				continue
+			}
+			inOOSBlock = false
+		}
+		lineLow := strings.ToLower(line)
+		if idx := strings.Index(lineLow, "key oos exclusions:"); idx >= 0 {
+			rest := line[idx:]
+			if semi := strings.IndexByte(rest, ';'); semi >= 0 {
+				line = line[:idx] + rest[semi+1:]
+			} else {
+				line = line[:idx]
+			}
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
 
 func recordDiscoveryCoverageFact(ts *db.ExplorationStore, intentID int64, surface string, art DiscoveryArtifact) (int64, error) {

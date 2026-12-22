@@ -302,6 +302,32 @@ func (g *Governor) reserve(h *hostState) (wait time.Duration, turn time.Time, n 
 	return h.untilTurn(turn), turn, h.reserved
 }
 
+// reserveFor reserves a token from h only if the required wait fits within
+// ctx's deadline (when set). Rejecting upfront prevents unbounded token debt
+// under bursty load that would otherwise starve the host indefinitely.
+func (g *Governor) reserveFor(ctx context.Context, h *hostState) (wait time.Duration, ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refill(h)
+	nextTokens := h.tokens - 1
+	turn := h.last.Add(time.Duration(-nextTokens/g.p.RPS*float64(time.Second)) - h.paused)
+	wait = h.untilTurn(turn)
+	if dl, hasDL := ctx.Deadline(); hasDL && wait > time.Until(dl) {
+		return 0, false
+	}
+	h.tokens = nextTokens
+	h.reserved++
+	return wait, true
+}
+
+// unreserve returns a reserved token when a caller cancels before sending.
+func (g *Governor) unreserve(h *hostState) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refill(h)
+	h.tokens = min(float64(g.p.Burst), h.tokens+1)
+}
+
 // refill adds to h the tokens earned since the last call. g.mu is held.
 func (g *Governor) refill(h *hostState) {
 	now := time.Now()

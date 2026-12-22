@@ -52,17 +52,24 @@ func Wait(ctx context.Context, hostKey string) error { return Current().Wait(ctx
 // Wait takes a token of the host's bucket plus the jitter, as a governed request
 // does, and counts the request in the host's noise counter. It takes no
 // in-flight slot, and nothing is cached, coalesced or retried. Off, it returns
-// at once and counts nothing. An error means ctx ended first; the request is
-// counted either way, since the caller sends it regardless.
+// at once and counts nothing. When ctx's deadline would be exceeded or ctx is
+// cancelled before the wait completes, no token debt is kept and err is returned
+// so the caller can fail closed with HTTP 429 without starving the host.
 func (g *Governor) Wait(ctx context.Context, hostKey string) error {
 	if g.off() {
 		return nil
 	}
 	h := g.host(hostKey)
-	wait, _, _ := g.reserve(h)
-	err := sleep(ctx, wait+g.jitter())
+	wait, ok := g.reserveFor(ctx, h)
+	if !ok {
+		return context.DeadlineExceeded
+	}
+	if err := sleep(ctx, wait+g.jitter()); err != nil {
+		g.unreserve(h)
+		return err
+	}
 	g.mu.Lock()
 	h.sent++
 	g.mu.Unlock()
-	return err
+	return nil
 }

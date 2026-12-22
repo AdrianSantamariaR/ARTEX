@@ -65,16 +65,20 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 				}
 			}
 		}
-		s.t.rememberFingerprintFlow(f)
-		s.t.rememberFlowTask(f)
 	}
 	if otherUpstream(f) {
 		f.UseSeparateClient = true
 	}
+	// Pace BEFORE rememberFingerprintFlow / rememberFlowTask so a local 429
+	// rejection (which skips sink.Response in go-mitmproxy) never leaks map entries.
 	if _, marked := s.paced.Load(id); marked {
-		pace(f)
+		if !pace(f) {
+			return
+		}
 	}
 	if s.t != nil {
+		s.t.rememberFingerprintFlow(f)
+		s.t.rememberFlowTask(f)
 		s.t.rememberFlowStart(f)
 	}
 }
@@ -134,7 +138,9 @@ func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 
 // pace waits for the request's host under the current noise profile, bounded
 // by paceWaitMax and by the request's own context. Off returns at once.
-func pace(f *mproxy.Flow) {
+// On timeout/cancellation it fails closed with a local HTTP 429 so bursty tools
+// (e.g. ffuf) never flood targets unpaced.
+func pace(f *mproxy.Flow) bool {
 	ctx := context.Background()
 	if raw := f.Request.Raw(); raw != nil {
 		ctx = raw.Context()
@@ -143,6 +149,16 @@ func pace(f *mproxy.Flow) {
 	defer cancel()
 	host := egress.HostKey(f.Request.URL)
 	if err := egress.Wait(ctx, host); err != nil {
-		slog.Warn("[traffic] pacing request stopped waiting, sending unpaced", "host", host, "err", err)
+		slog.Warn("[traffic] pacing wait exceeded; rejecting locally with 429 (fail-closed)", "host", host, "err", err)
+		hdr := make(http.Header)
+		hdr.Set("Content-Type", "text/plain; charset=utf-8")
+		hdr.Set("Retry-After", "5")
+		f.Response = &mproxy.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     hdr,
+			Body:       []byte("ARTEX local pacing limit exceeded; slow down request rate.\n"),
+		}
+		return false
 	}
+	return true
 }
