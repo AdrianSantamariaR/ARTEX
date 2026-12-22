@@ -28,3 +28,17 @@ func TestConfinedGrepGlobForms(t *testing.T) {
 		}
 	}
 }
+
+func TestExpandBraces(t *testing.T) {
+	for pattern, want := range map[string]string{
+		"*.go":            "*.go",
+		"*.{ts,tsx}":      "*.ts *.tsx",
+		"{a,b}/*.{js,ts}": "a/*.js a/*.ts b/*.js b/*.ts",
+		"README{,.md}":    "README README.md",
+		"unclosed{a,b":    "unclosed{a,b",
+	} {
+		if got := strings.Join(expandBraces(pattern), " "); got != want {
+			t.Errorf("expandBraces(%q) = %q, want %q", pattern, got, want)
+		}
+	}
+}
