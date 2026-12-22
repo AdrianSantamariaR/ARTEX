@@ -184,7 +184,8 @@ func calcCSegment(ipStr string) string {
 }
 
 // normalizeURL lowercases scheme and host, drops userinfo (credentials must
-// never reach assets.url), and strips trailing slash from bare roots.
+// never reach assets.url) and the scheme's default port, and strips trailing
+// slash from bare roots.
 func normalizeURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -193,6 +194,12 @@ func normalizeURL(raw string) string {
 	u.Scheme = strings.ToLower(u.Scheme)
 	u.Host = strings.ToLower(u.Host)
 	u.User = nil
+	// assets.url is the dedup key, and :443 on https names the same URL as no port.
+	if p := u.Port(); p != "" {
+		if def := defaultPort(u.Scheme, ""); def != 0 && defaultPort(u.Scheme, p) == def {
+			u.Host = strings.TrimSuffix(u.Host, ":"+p)
+		}
+	}
 	s := u.String()
 	if strings.HasSuffix(s, "/") && u.Path == "/" && u.RawQuery == "" {
 		s = strings.TrimSuffix(s, "/")
