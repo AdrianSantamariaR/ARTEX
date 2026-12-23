@@ -2,6 +2,7 @@ package notify
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"maps"
 
@@ -32,6 +33,8 @@ type fakeSMTP struct {
 	rcptReply string
 	// mailReply is the reply to MAIL FROM; default 250.
 	mailReply string
+	// authReply answers AUTH; empty accepts it.
+	authReply string
 	// advertiseAuth declares AUTH PLAIN support in EHLO when true.
 	advertiseAuth bool
 
@@ -112,7 +115,7 @@ func (f *fakeSMTP) serve() {
 		case strings.HasPrefix(line, "AUTH"):
 			// Simplified: PLAIN's initial response may span multiple lines; just
 			// accept it.
-			w("235 2.7.0 Authentication successful")
+			w(cmp.Or(f.authReply, "235 2.7.0 Authentication successful"))
 		case strings.HasPrefix(line, "MAIL FROM"):
 			w(f.mailReply)
 		case strings.HasPrefix(line, "RCPT TO"):
@@ -266,6 +269,22 @@ func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 				t.Errorf("the error should keep the server's reply code: %v", err)
 			}
 		})
+	}
+}
+
+func TestEmailSendClassifiesSMTPAuthReplies(t *testing.T) {
+	for reply, permanent := range map[string]bool{
+		"454 4.7.0 Temporary authentication failure":   false,
+		"535 5.7.8 Authentication credentials invalid": true,
+	} {
+		f := newFakeSMTP(t)
+		f.authReply = reply
+		f.advertiseAuth = true
+		cfg := emailCfg(t, f, map[string]any{"username": "artex", "password": "pw"})
+		_, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg())
+		if err == nil || IsPermanent(err) != permanent {
+			t.Errorf("%q: err=%v, want permanent=%v", reply, err, permanent)
+		}
 	}
 }
 

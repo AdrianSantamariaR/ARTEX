@@ -116,6 +116,11 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 			if strings.Contains(err.Error(), "unencrypted connection") {
 				return 0, Permanent(fmt.Errorf("refusing to send credentials: the connection is not encrypted. Enable TLS, or use port 465 (implicit TLS), or tick the \"Enable TLS\" checkbox (%w)", err))
 			}
+			// A 4xx reply, such as 454 "temporary authentication failure", can
+			// succeed later.
+			if code := smtpReplyCode(err.Error()); code >= 400 && code < 500 {
+				return 0, fmt.Errorf("SMTP authentication failed: %w", err)
+			}
 			return 0, Permanent(fmt.Errorf("SMTP authentication failed: %w", err))
 		}
 	}
