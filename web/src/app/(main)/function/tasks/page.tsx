@@ -124,6 +124,7 @@ import { useQueryState } from "@/hooks/use-query-state";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import { COVERAGE_PROFILES } from "@/lib/coverage-frontier";
+import { isSubmitEnter } from "@/lib/enter-key";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { setVisibleInterval } from "@/lib/polling";
@@ -1385,7 +1386,7 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
           onChange={(event) => setName(event.target.value)}
           onBlur={() => void finishEditing()}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
+            if (isSubmitEnter(event)) {
               event.preventDefault();
               event.currentTarget.blur();
             } else if (event.key === "Escape") {
@@ -2605,7 +2606,7 @@ function CategoryPicker({
           placeholder={selectedIDs.length ? "" : t("Search categories, or type a new name and press Enter to create")}
           onKeyDown={(e) => {
             // Enter with zero matches = create; with matches, keep base-ui's "Enter selects the highlighted item".
-            if (e.key === "Enter" && matchCount === 0 && trimmed) {
+            if (isSubmitEnter(e) && matchCount === 0 && trimmed) {
               e.preventDefault();
               void createAndSelect();
             }
@@ -3049,7 +3050,7 @@ function CategoryManagementSheet({
                         placeholder={t("e.g. External assessment")}
                         maxLength={80}
                         onKeyDown={(event) => {
-                          if (event.key === "Enter") void saveCategory();
+                          if (isSubmitEnter(event)) void saveCategory();
                         }}
                       />
                       <FieldDescription>

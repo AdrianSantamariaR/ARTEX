@@ -60,6 +60,7 @@ import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import { nextSelectedIdForAgentFilter, resolveDraftAgentKey } from "@/lib/chat-agent-filter";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { isSubmitEnter } from "@/lib/enter-key";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, removeLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { updateQuery } from "@/lib/navigation";
@@ -971,7 +972,7 @@ const ConversationItem = React.memo(function ConversationItem({
             if (!cancelRenameRef.current) onCommitRename(conv.id, renameText);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") onCommitRename(conv.id, renameText);
+            if (isSubmitEnter(e)) onCommitRename(conv.id, renameText);
             if (e.key === "Escape") {
               e.preventDefault();
               cancelRenameRef.current = true;

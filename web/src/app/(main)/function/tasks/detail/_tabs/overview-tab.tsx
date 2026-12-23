@@ -39,6 +39,7 @@ import {
   isSameFrontierKey,
   MAX_WAIVER_REASON_LEN,
 } from "@/lib/coverage-frontier";
+import { isSubmitEnter } from "@/lib/enter-key";
 import { formatBytes, formatShortDateTime, formatTokens } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
 import { queryKeys } from "@/lib/query/keys";
@@ -497,7 +498,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               value={goalText}
               onChange={(e) => dispatch({ type: "goalFormChanged", patch: { text: e.target.value } })}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void addGoal();
+                if (isSubmitEnter(e)) void addGoal();
               }}
               disabled={goalBusy}
             />
@@ -507,7 +508,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               value={goalVuln}
               onChange={(e) => dispatch({ type: "goalFormChanged", patch: { vulnclass: e.target.value } })}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void addGoal();
+                if (isSubmitEnter(e)) void addGoal();
               }}
               disabled={goalBusy}
             />
@@ -530,7 +531,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       disabled={goalWaiveBusy}
                       onChange={(e) => setGoalWaiveReason(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && canSubmitWaiver(goalWaiveReason)) void waiveGoal(g);
+                        if (isSubmitEnter(e) && canSubmitWaiver(goalWaiveReason)) void waiveGoal(g);
                         if (e.key === "Escape") setGoalWaiveId(null);
                       }}
                       autoFocus
@@ -561,7 +562,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       value={editText}
                       onChange={(e) => dispatch({ type: "goalEditorChanged", patch: { text: e.target.value } })}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEditGoal(g);
+                        if (isSubmitEnter(e)) void saveEditGoal(g);
                         if (e.key === "Escape") dispatch({ type: "goalEditCancelled" });
                       }}
                       disabled={goalBusy}
@@ -573,7 +574,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       value={editVuln}
                       onChange={(e) => dispatch({ type: "goalEditorChanged", patch: { vulnclass: e.target.value } })}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEditGoal(g);
+                        if (isSubmitEnter(e)) void saveEditGoal(g);
                         if (e.key === "Escape") dispatch({ type: "goalEditCancelled" });
                       }}
                       disabled={goalBusy}
@@ -699,7 +700,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               value={conText}
               onChange={(e) => dispatch({ type: "constraintFormChanged", patch: { text: e.target.value } })}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void addConstraint();
+                if (isSubmitEnter(e)) void addConstraint();
               }}
               disabled={conBusy}
             />
@@ -737,7 +738,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       value={editConText}
                       onChange={(e) => dispatch({ type: "constraintEditorChanged", patch: { text: e.target.value } })}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEditConstraint(c);
+                        if (isSubmitEnter(e)) void saveEditConstraint(c);
                         if (e.key === "Escape") dispatch({ type: "constraintEditCancelled" });
                       }}
                       disabled={conBusy}
@@ -902,7 +903,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                                   dispatch({ type: "frontierWaiveReasonChanged", reason: e.target.value })
                                 }
                                 onKeyDown={(e) => {
-                                  if (e.key === "Enter" && canSubmitWaiver(waiveReason)) void submitFrontierWaive();
+                                  if (isSubmitEnter(e) && canSubmitWaiver(waiveReason)) void submitFrontierWaive();
                                   if (e.key === "Escape") dispatch({ type: "frontierWaiveClosed" });
                                 }}
                               />
@@ -1116,7 +1117,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               value={scopeValueInput}
               onChange={(e) => dispatch({ type: "scopeFormChanged", patch: { value: e.target.value } })}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void addScope();
+                if (isSubmitEnter(e)) void addScope();
               }}
               disabled={scopeBusy}
             />
@@ -1959,7 +1960,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             value={newPattern}
             onChange={(e) => dispatch({ type: "formChanged", patch: { pattern: e.target.value } })}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void add();
+              if (isSubmitEnter(e)) void add();
             }}
             disabled={busy}
           />
@@ -2009,7 +2010,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     value={editPattern}
                     onChange={(e) => dispatch({ type: "editorChanged", patch: { pattern: e.target.value } })}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") void saveEdit(r);
+                      if (isSubmitEnter(e)) void saveEdit(r);
                       if (e.key === "Escape") dispatch({ type: "editCancelled" });
                     }}
                     disabled={busy}

@@ -15,6 +15,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { isSubmitEnter } from "@/lib/enter-key";
 import type { SSProject, SSTask } from "@/lib/types";
 
 import { type Dimension, initialSyncWorkbenchState, syncWorkbenchReducer } from "./_state/sync-workbench.reducer";
@@ -387,7 +388,7 @@ function SyncWorkbench() {
               value={search}
               onChange={(e) => dispatch({ type: "searchChanged", search: e.target.value })}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (isSubmitEnter(e)) {
                   dispatch({ type: "searchSubmitted" });
                   load();
                 }

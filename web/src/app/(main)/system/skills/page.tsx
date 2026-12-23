@@ -40,6 +40,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { isSubmitEnter } from "@/lib/enter-key";
 import { formatShortDateTime } from "@/lib/format";
 import { refreshQueries, writeQueryData } from "@/lib/query/client";
 import { type ReadState, watchFreshRead } from "@/lib/query/fresh-read";
@@ -672,7 +673,7 @@ export default function SkillsPage() {
           value={newEntryName}
           onChange={(e) => dispatch({ type: "inlineCreateNameChanged", name: e.target.value })}
           onKeyDown={(e) => {
-            if (e.key === "Enter") {
+            if (isSubmitEnter(e)) {
               cancelRef.current = false;
               void commitCreate();
             }

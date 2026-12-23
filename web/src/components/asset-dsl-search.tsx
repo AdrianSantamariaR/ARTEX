@@ -333,7 +333,8 @@ export function AssetDslSearch({
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!open || suggestions.length === 0) return;
+    // An IME that is composing uses these keys itself.
+    if (!open || suggestions.length === 0 || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setSelIdx((i) => Math.min(i + 1, suggestions.length - 1));

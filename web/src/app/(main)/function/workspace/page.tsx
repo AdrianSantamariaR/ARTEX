@@ -28,6 +28,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useQueryState } from "@/hooks/use-query-state";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { isSubmitEnter } from "@/lib/enter-key";
 import { formatBytes, formatShortDateTime } from "@/lib/format";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -428,7 +429,7 @@ export default function WorkspacePage() {
             autoFocus
             value={mkdir.name}
             onChange={(e) => dispatch({ type: "mkdirNameChanged", name: e.target.value })}
-            onKeyDown={(e) => e.key === "Enter" && doMkdir()}
+            onKeyDown={(e) => isSubmitEnter(e) && doMkdir()}
             placeholder={t("Folder name")}
           />
           <DialogFooter>
